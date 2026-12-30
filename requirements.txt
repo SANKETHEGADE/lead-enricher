@@ -1,0 +1,16 @@
+# Runtime dependencies, pinned to the versions verified on Windows 11 + CPython 3.14.6
+# (every package below ships a cp314 / abi3 / pure-python wheel - no compiler needed).
+# Linux and CPython 3.12 / 3.13 resolve the same pins.
+anthropic==2.25.0
+google-genai==3.12.0
+playwright==1.66.1
+pydantic==2.14.4
+pydantic-settings==2.16.4
+typer==0.30.3
+rich==15.0.0
+httpx==0.29.0
+httpx2==2.18.4
+beautifulsoup4==4.15.0
+lxml==6.2.1
+tiktoken==0.14.0
+ddgs==9.16.3

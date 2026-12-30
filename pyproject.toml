@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lead-enricher"
+version = "1.0.0"
+description = "Autonomous Lead Enrichment Agent: Playwright browsing + two-pass DOM compression + a bounded LLM (Claude or Gemini) tool-calling loop."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "anthropic>=2.25,<3",
+    "google-genai>=3.12,<4",
+    "playwright>=1.66,<2",
+    "pydantic>=2.13,<3",
+    "pydantic-settings>=2.16,<3",
+    "typer>=0.27,<1",
+    "rich>=15,<16",
+    "httpx>=0.28,<1",
+    "httpx2>=2,<3",
+    "beautifulsoup4>=4.15,<5",
+    "lxml>=6.2,<7",
+    "tiktoken>=0.14,<1",
+    "ddgs>=9.16,<10",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9,<10",
+    "pytest-asyncio>=1.5,<2",
+    "ruff>=0.17",
+    "mypy>=2.5,<3",
+]
+
+[project.scripts]
+lead-enricher = "lead_enricher.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lead_enricher"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+markers = [
+    "browser: drives a real local Chromium against a loopback fixture server (skipped when Chromium is not installed)",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "RUF", "ASYNC", "PIE", "RET"]
+ignore = [
+    "RUF001", # ambiguous unicode in strings: scraped-text normalisation tables need them
+    "SIM105", # explicit try/except/pass reads better than contextlib.suppress in teardown paths
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/lead_enricher/cli.py" = ["B008"] # typer.Option()/Argument() defaults are the Typer idiom
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src"]
+plugins = ["pydantic.mypy"]
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["ddgs", "ddgs.*"]
+ignore_missing_imports = true
