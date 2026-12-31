@@ -123,7 +123,7 @@ class Navigator:
                 anthropic.PermissionDeniedError,
                 anthropic.NotFoundError,
             ) as exc:
-                raise FatalAPIError(describe_api_error(exc)) from exc
+                raise FatalAPIError(describe_api_error(exc), status_code=exc.status_code) from exc
             except anthropic.BadRequestError as exc:
                 state.warn(f"navigator request rejected: {describe_api_error(exc)}")
                 return NavigatorOutcome("api_stop", state.steps_taken, describe_api_error(exc))

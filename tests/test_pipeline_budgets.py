@@ -9,7 +9,9 @@ import asyncio
 import time
 from typing import Any
 
+import anthropic
 import pytest
+from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
 from conftest import (
@@ -22,6 +24,7 @@ from conftest import (
     FakeMessages,
     FakeSessionFactory,
     add_page,
+    api_status_error,
     draft_payload,
     json_message,
     make_settings,
@@ -32,9 +35,10 @@ from lead_enricher.agent import gemini as gemini_module
 from lead_enricher.agent import orchestrator as orchestrator_module
 from lead_enricher.agent.extractor import build_dossier
 from lead_enricher.agent.gemini import GeminiClient, gemini_structured_call, transient_backoff, usage_from_gemini
-from lead_enricher.agent.llm import structured_call
+from lead_enricher.agent.llm import FatalAPIError, structured_call
 from lead_enricher.agent.orchestrator import LeadEnrichmentPipeline
 from lead_enricher.agent.state import PageRecord, ResearchState, SearchRecord
+from lead_enricher.agent.triage import triage_candidates
 from lead_enricher.config import Settings
 from lead_enricher.evidence import (
     compact_llms_txt,
@@ -48,12 +52,13 @@ from lead_enricher.observability.cost_tracker import CostTracker
 from lead_enricher.schemas import LeadExtractionDraft, OverviewRepair
 from lead_enricher.scraper.browser import TextFetchResult
 from lead_enricher.scraper.cleaner import PageMetrics, TokenEstimator, harvest_page
-from lead_enricher.scraper.discovery import read_root_resources, read_text_resources
+from lead_enricher.scraper.discovery import Candidate, read_root_resources, read_text_resources
 from lead_enricher.scraper.urls import DomainScope, canonical_key
 from lead_enricher.tools.registry import CONCLUDE, DISCOVER_SITE_MAP, ToolExecutor
 from lead_enricher.tools.search import SearchClient, SearchHit
 from test_gemini_backend import FakeGeminiModels, gemini_response, gemini_usage
 from test_orchestrator_output_cli import ScriptedSearchProvider, acme_fetcher, new_client, script_acme_navigation
+from test_tools_and_cost import triage_site_fetcher
 
 HP_MODEL = "claude-opus-5-6"
 STANDARD_MODEL = "claude-sonnet-5-6"
@@ -135,6 +140,127 @@ async def test_a_successful_high_precision_draft_is_used_and_repair_runs_on_the_
     assert repair_call["model"] == STANDARD_MODEL and repair_call["output_config"]["effort"] == "low"
     assert "thinking" not in repair_call  # a mechanical rewrite: no extended thinking
     assert state.extraction_model == HP_MODEL
+
+
+def acme_state() -> ResearchState:
+    state = make_state()
+    add_page(state)
+    add_page(state, ABOUT_URL, ABOUT_HTML)
+    return state
+
+
+def drafted_models(client: FakeClient) -> list[str]:
+    return [call["model"] for call in client.messages.calls_for("LeadExtractionDraft")]
+
+
+@pytest.mark.parametrize(("kind", "status"), [(anthropic.NotFoundError, 404), (anthropic.PermissionDeniedError, 403)])
+async def test_a_high_precision_model_the_key_cannot_use_falls_back_to_the_standard_model(
+    reporter: RunReporter, kind: type[anthropic.APIStatusError], status: int
+) -> None:
+    client = new_client()
+    script_acme_navigation(client.messages)
+    client.messages.script(
+        "LeadExtractionDraft", api_status_error(kind, status, "model not available"), json_message(draft_payload())
+    )
+    sessions = FakeSessionFactory()
+    sessions.queue(acme_fetcher())
+    runner = LeadEnrichmentPipeline(make_settings(), client, sessions, None, reporter, high_precision=True)  # type: ignore[arg-type]
+
+    [report] = await runner.run_batch(["acme-corp.com"])
+
+    assert report.status == "success"  # not a batch-wide fatal error: the standard model can still extract
+    assert drafted_models(client) == [HP_MODEL, STANDARD_MODEL]
+    telemetry = report.telemetry
+    assert telemetry.models["extractor"] == STANDARD_MODEL
+    assert telemetry.models["high_precision_attempted"] == HP_MODEL
+    [warning] = [w for w in telemetry.errors_or_warnings if w.startswith(f"high-precision model {HP_MODEL}")]
+    assert f"HTTP {status}" in warning and warning.endswith(f"fell back to {STANDARD_MODEL}")
+    assert not any(w.startswith("fatal API error") for w in telemetry.errors_or_warnings)
+
+
+async def test_an_invalid_key_on_the_high_precision_model_still_fails_the_batch_fast(reporter: RunReporter) -> None:
+    client = new_client()
+    script_acme_navigation(client.messages)
+    client.messages.script(
+        "LeadExtractionDraft", api_status_error(anthropic.AuthenticationError, 401, "invalid x-api-key")
+    )
+    sessions = FakeSessionFactory()
+    sessions.queue(acme_fetcher())
+    runner = LeadEnrichmentPipeline(make_settings(), client, sessions, None, reporter, high_precision=True)  # type: ignore[arg-type]
+
+    reports = await runner.run_batch(["acme-corp.com", "globex.com"])
+
+    assert [report.status for report in reports] == ["failed", "failed"]
+    assert drafted_models(client) == [HP_MODEL]  # no fallback attempt: a bad key fails every model
+    assert any(w.startswith("fatal API error: AuthenticationError") for w in reports[0].telemetry.errors_or_warnings)
+    assert reports[1].telemetry.errors_or_warnings[0].startswith("skipped after a fatal API error")
+
+
+async def test_a_fatal_error_on_the_standard_model_after_the_fallback_propagates(reporter: RunReporter) -> None:
+    client = new_client()
+    client.messages.script(
+        "LeadExtractionDraft",
+        api_status_error(anthropic.NotFoundError, 404, "no access to the high-precision model"),
+        api_status_error(anthropic.NotFoundError, 404, "no access to the standard model"),
+    )
+    runner = LeadEnrichmentPipeline(make_settings(), client, FakeSessionFactory(), None, reporter, high_precision=True)  # type: ignore[arg-type]
+
+    with pytest.raises(FatalAPIError, match="no access to the standard model") as caught:
+        await runner._extract_and_verify(acme_state(), CostTracker())
+
+    assert caught.value.status_code == 404
+    assert drafted_models(client) == [HP_MODEL, STANDARD_MODEL]
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "unavailable"),
+    [
+        (404, "models/gemini-3.8-flash is not found", True),
+        (403, "Permission denied on this model", True),
+        (401, "Request had invalid authentication credentials", False),
+        (400, "API key not valid. Please pass a valid API key.", False),
+    ],
+)
+async def test_gemini_fatal_errors_say_whether_only_the_model_is_unavailable(
+    status: int, message: str, unavailable: bool
+) -> None:
+    models = FakeGeminiModels()
+    models.script(genai_errors.ClientError(status, {"error": {"message": message}}))
+
+    with pytest.raises(FatalAPIError) as caught:
+        await gemini_structured_call(
+            GeminiClient("unused", models_api=models),
+            model="gemini-3.8-flash",
+            system_prompt="s",
+            user_content="u",
+            schema=OverviewRepair,
+            max_tokens=100,
+            effort="high",
+            stage="extractor",
+            tracker=CostTracker(),
+        )
+
+    assert caught.value.status_code == status
+    assert caught.value.model_unavailable is unavailable
+
+
+async def test_a_failed_triage_call_is_reported_in_the_domain_warnings(reporter: RunReporter) -> None:
+    settings = make_settings(site_map_candidate_limit=4)  # more candidates than fit, so triage runs
+    client = FakeClient()
+    client.messages.script("TriageResult", api_status_error(anthropic.InternalServerError, 503, "overloaded"))
+    tracker = CostTracker()
+    state = make_state(settings=settings)
+
+    async def triage(domain: str, found: list[Candidate]) -> list[Candidate] | None:
+        return await triage_candidates(client, settings, tracker, reporter, domain, found)
+
+    executor = ToolExecutor(state, triage_site_fetcher(), None, settings, reporter, tracker, triage)
+    await executor.execute(DISCOVER_SITE_MAP, {})
+
+    assert len(client.messages.calls_for("TriageResult")) == 1
+    assert state.site_map is not None and not state.site_map.triaged
+    assert "triage unavailable; candidates ranked by URL heuristics" in state.site_map.notes
+    assert "site-map triage gave no ranking; candidates ranked by URL heuristics" in state.warnings  # telemetry
 
 
 async def test_optional_searches_are_skipped_when_little_extraction_budget_is_left(reporter: RunReporter) -> None:

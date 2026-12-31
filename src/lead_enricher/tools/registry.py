@@ -376,6 +376,7 @@ class ToolExecutor:
                 triaged = True
             else:
                 notes.append("triage unavailable; candidates ranked by URL heuristics")
+                state.warn("site-map triage gave no ranking; candidates ranked by URL heuristics")
         candidates = candidates[: self._settings.site_map_candidate_limit]
 
         site_map = SiteMap(

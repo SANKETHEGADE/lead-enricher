@@ -314,18 +314,29 @@ class LeadEnrichmentPipeline:
                 state, tracker, model=self._extractor_model, effort=self._extractor_effort, deadline=deadline
             )
         budget = min(_HIGH_PRECISION_MAX_S, settings.extraction_timeout_s * _HIGH_PRECISION_SHARE)
-        draft = await self._extractor.extract(
-            state,
-            tracker,
-            model=self._extractor_model,
-            effort=self._extractor_effort,
-            deadline=min(deadline, time.monotonic() + budget),
-            attempts=1,
-            failure_note=(
-                f"high-precision extraction on {self._extractor_model} gave no draft; "
+        try:
+            draft = await self._extractor.extract(
+                state,
+                tracker,
+                model=self._extractor_model,
+                effort=self._extractor_effort,
+                deadline=min(deadline, time.monotonic() + budget),
+                attempts=1,
+                failure_note=(
+                    f"high-precision extraction on {self._extractor_model} gave no draft; "
+                    f"fell back to {self._standard_model}"
+                ),
+            )
+        except FatalAPIError as exc:
+            if not exc.model_unavailable:
+                raise  # a bad key (401) fails every model: abort fast, as on the standard path
+            # The key cannot use this model (403/404); the standard model may still work. Its own fatal error,
+            # if any, propagates from the call below.
+            state.warn(
+                f"high-precision model {self._extractor_model} is not available to this key ({exc}); "
                 f"fell back to {self._standard_model}"
-            ),
-        )
+            )
+            draft = None
         if draft is not None:
             state.extraction_model = self._extractor_model
             return draft

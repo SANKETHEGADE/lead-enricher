@@ -112,7 +112,7 @@ async def structured_call[T: BaseModel](
     except TimeoutError:
         return StructuredResult(None, f"timeout after {int(within_s or 0)}s", retryable=True)
     except (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.NotFoundError) as exc:
-        raise FatalAPIError(describe_api_error(exc)) from exc
+        raise FatalAPIError(describe_api_error(exc), status_code=exc.status_code) from exc
     except anthropic.BadRequestError as exc:
         return StructuredResult(None, describe_api_error(exc), retryable=False)
     except anthropic.RateLimitError as exc:

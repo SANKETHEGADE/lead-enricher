@@ -235,7 +235,7 @@ async def gemini_structured_call[T: BaseModel](
         return StructuredResult(None, f"timeout after {int(within_s or 0)}s", retryable=True)
     except genai_errors.APIError as exc:
         if is_fatal_gemini_error(exc):
-            raise FatalAPIError(describe_gemini_error(exc)) from exc
+            raise FatalAPIError(describe_gemini_error(exc), status_code=getattr(exc, "code", None)) from exc
         code = getattr(exc, "code", 0) or 0
         retryable = code == 429 or code >= 500
         return StructuredResult(None, describe_gemini_error(exc), retryable=retryable)
@@ -318,7 +318,7 @@ async def run_gemini_navigator(
             return NavigatorOutcome("timeout", state.steps_taken)
         except genai_errors.APIError as exc:
             if is_fatal_gemini_error(exc):
-                raise FatalAPIError(describe_gemini_error(exc)) from exc
+                raise FatalAPIError(describe_gemini_error(exc), status_code=getattr(exc, "code", None)) from exc
             code = getattr(exc, "code", 0) or 0
             detail = describe_gemini_error(exc)
             if code == 400:
