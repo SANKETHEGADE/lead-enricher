@@ -340,7 +340,7 @@ async def test_discover_site_map_maps_the_site_and_stores_evidence(reporter: Run
 
 async def test_a_fatal_api_error_in_triage_propagates_out_of_the_executor(reporter: RunReporter) -> None:
     # A bad key or model id on the triage call must abort the batch, not be reported as a failed tool call.
-    settings = make_settings()
+    settings = make_settings(site_map_candidate_limit=4)  # more candidates than fit, so triage runs
     client = FakeClient()
     client.messages.script("TriageResult", api_status_error(anthropic.AuthenticationError, 401, "invalid x-api-key"))
     tracker = CostTracker()
@@ -543,14 +543,14 @@ async def test_serpapi_error_payload_is_surfaced_without_the_key() -> None:
 
 
 async def test_duckduckgo_provider_runs_in_a_thread_and_wraps_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_rows(self: DuckDuckGoProvider, query: str, max_results: int, backend: str) -> list[dict[str, Any]]:
+    def fake_rows(self: DuckDuckGoProvider, query: str, max_results: int, *_: object) -> list[dict[str, Any]]:
         return [{"title": "Acme", "href": "https://acme.example.org", "body": "Acme builds API tools."}]
 
     monkeypatch.setattr(DuckDuckGoProvider, "_search_sync", fake_rows)
     hits = await DuckDuckGoProvider(5).search("Acme", 5)
     assert hits == [SearchHit("Acme", "https://acme.example.org", "Acme builds API tools.", "duckduckgo")]
 
-    def explode(self: DuckDuckGoProvider, query: str, max_results: int, backend: str) -> list[dict[str, Any]]:
+    def explode(self: DuckDuckGoProvider, query: str, max_results: int, *_: object) -> list[dict[str, Any]]:
         raise RuntimeError("Ratelimit")
 
     monkeypatch.setattr(DuckDuckGoProvider, "_search_sync", explode)
@@ -562,7 +562,9 @@ async def test_duckduckgo_falls_through_flaky_engines_in_order(monkeypatch: pyte
     # Observed live: "Paul Copplestone Supabase LinkedIn" failed on auto/duckduckgo/bing but Google answered.
     tried: list[str] = []
 
-    def by_engine(self: DuckDuckGoProvider, query: str, max_results: int, backend: str) -> list[dict[str, Any]]:
+    def by_engine(
+        self: DuckDuckGoProvider, query: str, max_results: int, backend: str, timeout_s: float
+    ) -> list[dict[str, Any]]:
         tried.append(backend)
         if backend == "auto":
             raise RuntimeError("No results found.")
@@ -578,9 +580,50 @@ async def test_duckduckgo_falls_through_flaky_engines_in_order(monkeypatch: pyte
     assert tried == ["auto", "bing", "google"]  # stops at the first engine with rows
     assert hits[0].url == "https://www.linkedin.com/in/paulcopplestone"
 
-    monkeypatch.setattr(DuckDuckGoProvider, "_search_sync", lambda self, q, n, backend: [])
+    monkeypatch.setattr(DuckDuckGoProvider, "_search_sync", lambda self, q, n, backend, timeout_s: [])
     response = await SearchClient([DuckDuckGoProvider(5, ("auto", "google"))]).search("nobody")
-    assert response.error == "duckduckgo: auto: no results; google: no results"
+    assert response.error == "duckduckgo: no results (auto, google)"
+
+
+async def test_ddgs_no_results_exceptions_collapse_into_one_short_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    timeouts: list[float] = []
+
+    def no_results(self: DuckDuckGoProvider, query: str, n: int, backend: str, timeout_s: float) -> list[Any]:
+        timeouts.append(timeout_s)
+        raise RuntimeError(f"No results found. (engine {backend}: https://html.duckduckgo.com/html ...)")
+
+    monkeypatch.setattr(DuckDuckGoProvider, "_search_sync", no_results)
+    engines = ("auto", "google", "mojeek", "brave", "bing")
+    response = await SearchClient([DuckDuckGoProvider(5, engines)]).search("Vapi founders CEO")
+
+    # One line instead of five engine exception dumps in errors_or_warnings.
+    assert response.error == "duckduckgo: no results (auto, google, mojeek, brave, bing)"
+    assert all(0 < timeout <= 5 for timeout in timeouts)  # each attempt's DDGS timeout fits the budget
+
+
+async def test_ddgs_runs_at_most_two_worker_threads_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time as time_module
+
+    running = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def slow(self: DuckDuckGoProvider, query: str, n: int, backend: str, timeout_s: float) -> list[dict[str, Any]]:
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time_module.sleep(0.2)
+        with lock:
+            running -= 1
+        return [{"title": query, "href": f"https://example.org/{query}", "body": ""}]
+
+    monkeypatch.setattr(DuckDuckGoProvider, "_search_sync", slow)
+    provider = DuckDuckGoProvider(5)
+    results = await asyncio.gather(*(provider.search(f"q{index}", 5) for index in range(5)))
+
+    assert all(hits for hits in results) and peak == 2
 
 
 @pytest.mark.parametrize(
@@ -591,6 +634,13 @@ async def test_duckduckgo_falls_through_flaky_engines_in_order(monkeypatch: pyte
             "Jordan Dearsley - Vapi | LinkedIn",
         ),
         ("Ankit Sobti - Postman | LinkedIn...Abhinav Asthana - CEO", "Ankit Sobti - Postman | LinkedIn"),
+        (  # postman.com run: a one-letter word ("I am ...") glued onto the previous title
+            "Abhijit Kane - Postman (API Tools) | LinkedInI am Ankit Sobti, CTO and co-founder of Postman - LinkedIn",
+            "Abhijit Kane - Postman (API Tools) | LinkedIn",
+        ),
+        ("Jane Roe - CEO - Acme | LinkedInI'm the founder of Beta", "Jane Roe - CEO - Acme | LinkedIn"),
+        ("Acme Corp - Made in U.S.A | Shop", "Acme Corp - Made in U.S.A | Shop"),
+        ("Acme - IaaS and APIs for CTOs | CEO notes", "Acme - IaaS and APIs for CTOs | CEO notes"),
         ("Abhijit Kane - Co-founder - Postman | LinkedIn", "Abhijit Kane - Co-founder - Postman | LinkedIn"),
         ("Supabase on GitHub - Open source Postgres", "Supabase on GitHub - Open source Postgres"),
         ("Ryan McDonald - CTO - Acme | LinkedIn", "Ryan McDonald - CTO - Acme | LinkedIn"),

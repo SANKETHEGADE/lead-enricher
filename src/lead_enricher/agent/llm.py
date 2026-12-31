@@ -65,8 +65,16 @@ async def structured_call[T: BaseModel](
     effort: EffortLevel,
     stage: str,
     tracker: CostTracker,
+    within_s: float | None = None,
+    minimal_thinking: bool = False,
 ) -> StructuredResult[T]:
-    """One schema-constrained request. Dispatches to Gemini or Anthropic and returns a validated instance."""
+    """One schema-constrained request. Dispatches to Gemini or Anthropic and returns a validated instance.
+
+    ``within_s`` bounds the call: when it runs out the call is abandoned (its usage is still recorded if it
+    finishes later) and a retryable ``timeout`` failure is returned, so the caller decides whether to retry.
+    ``minimal_thinking`` is for small mechanical calls (triage, overview repair): no extended thinking on
+    Anthropic, ``ThinkingLevel.MINIMAL`` on Gemini.
+    """
     if isinstance(client, GeminiClient):
         return await gemini_structured_call(
             client,
@@ -78,25 +86,31 @@ async def structured_call[T: BaseModel](
             effort=effort,
             stage=stage,
             tracker=tracker,
+            within_s=within_s,
+            minimal_thinking=minimal_thinking,
         )
 
+    request: dict[str, Any] = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": cached_system(system_prompt),
+        "messages": [{"role": "user", "content": user_content}],
+        "output_config": {"effort": effort, "format": {"type": "json_schema", "schema": output_schema(schema)}},
+    }
+    if not minimal_thinking:
+        request["thinking"] = {"type": "adaptive"}
+    if within_s is not None:
+        request["timeout"] = max(1.0, within_s)  # per-request SDK timeout; the guard below bounds the total
     try:
         response = await tracker.guarded(
-            client.messages.create(
-                model=model,
-                max_tokens=max_tokens,
-                system=cached_system(system_prompt),
-                messages=[{"role": "user", "content": user_content}],
-                thinking={"type": "adaptive"},
-                output_config={
-                    "effort": effort,
-                    "format": {"type": "json_schema", "schema": output_schema(schema)},
-                },
-            ),
+            client.messages.create(**request),
             stage=stage,
             model=model,
             usage_of=lambda message: message.usage,
+            within_s=within_s,
         )
+    except TimeoutError:
+        return StructuredResult(None, f"timeout after {int(within_s or 0)}s", retryable=True)
     except (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.NotFoundError) as exc:
         raise FatalAPIError(describe_api_error(exc)) from exc
     except anthropic.BadRequestError as exc:

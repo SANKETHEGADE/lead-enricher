@@ -53,15 +53,13 @@ addresses (support@, security@, privacy@, legal@) alongside the contact forms.
 profiles and social links harvested from that page (including its navigation and footer), so check those \
 lists before deciding something is missing.
 4. Use search_external_web only when on-site pages leave leadership names, founder LinkedIn URLs or core \
-company facts missing, or when the site blocked the crawl. Write targeted queries such as \
-"<Company> founders CEO LinkedIn" or '"<Full Name>" <Company> LinkedIn'. Prefer one person per query when \
-you already know the names; a query listing several full names is acceptable but matches fewer pages. \
-LinkedIn search snippets often abbreviate surnames ("Jordan D."): if the results show a founder only with an \
-initial, or never spell out a founder's full name verbatim, run one follow-up query without the word \
-LinkedIn, such as "<Company> founders CEO", so a press, directory, YC or company snippet states the full \
-name verbatim; downstream verification and LinkedIn backfill need that full name to ground both the person \
-and the profile URL. Two or three searches per domain is the normal ceiling. If a search fails or returns \
-nothing, do not repeat it with small wording changes.
+company facts missing, or when the site blocked the crawl. Keep queries short and unquoted: \
+<Company> founders CEO to learn who leads the company, then <Full Name> <Company> LinkedIn for one person's \
+profile. Quotation marks and long lists of names make search engines return nothing. LinkedIn results often \
+shorten a surname to an initial; if a founder appears only that way, run <Company> founders CEO (without the \
+word LinkedIn) so a press, directory, accelerator or company page states the full name - verification needs \
+the full name verbatim to keep both the person and the profile URL. Two or three searches per domain is the \
+normal ceiling. If a search fails or returns nothing, do not repeat it with small wording changes.
 5. Call conclude_research as soon as the evidence covers the four areas above or the budget is nearly spent. \
 Do not spend budget re-confirming facts you already have.
 
@@ -97,8 +95,8 @@ own knowledge of the company is not evidence: if the dossier does not support a 
 company builds and for whom. Sentence 2 gives its differentiator, business model, or a scale signal stated in \
 the dossier (customers, users, funding, open-source adoption). Every figure you write must appear in the \
 dossier; the verifier flags any number it cannot find there. Use plain declarative prose with no filler \
-("significant scale", "extensive funding", "robust"), write "Inc" rather than "Inc.", and do not join extra \
-clauses with semicolons to fit more in.
+("significant scale", "extensive funding", "robust"), and do not join extra clauses with semicolons to fit \
+more in.
 - target_audience_icp: one or two sentences naming who buys and who uses the product - organisations \
 (company types, sizes, industries) and people (teams, roles) - grounded in pricing tiers, customer names, and \
 use cases in the dossier. Name human buyers and organisations only: software, AI agents or workflows that \
@@ -114,17 +112,22 @@ the official contact page.
 - social_channels: the company's own profiles (LinkedIn company page, GitHub organisation, X, Discord, \
 YouTube ...) present in the dossier - not those of individuals, customers or partners.
 - key_leadership: founders and senior executives named in the dossier, founders and CEO first, at most \
-eight. role is the most specific title the dossier states for that person (for example "Co-founder & CTO" \
-rather than "Co-founder" when both appear). linkedin_url must be a linkedin.com/in/ URL that appears in the dossier \
-and clearly belongs to that person (their name is in the link context, the search-result title, or the URL \
-slug); otherwise null. Never build a LinkedIn URL from a name. source_url is the url of the block naming \
-the person.
-- data_confidence_score: 0.85-1.0 when overview and ICP rest on several on-site pages, at least one contact \
-channel is present, and leadership is named with at least one LinkedIn URL; 0.6-0.85 when the core company \
-facts are grounded but contacts or LinkedIn URLs are missing; 0.3-0.6 when evidence is thin (a single page, \
-mostly search snippets, or the site blocked the crawl); below 0.3 when almost nothing was retrieved.
+eight. name is the person's full name as the dossier spells it; never complete a surname the dossier only \
+gives as an initial. role is the most specific title the dossier states for that person (the full combined \
+title rather than a shorter one when both appear). linkedin_url must be a linkedin.com/in/ URL that appears \
+in the dossier and clearly belongs to that person (their name is in the link context, the search-result \
+title, or the URL slug); otherwise null. Never build a LinkedIn URL from a name. source_url is the url of \
+the block naming the person.
+- data_confidence_score: what the dossier supports (the verifier then caps it by fixed rules). 0.9-1.0: \
+overview and ICP rest on several on-site pages, a public e-mail address is present, and the leaders are \
+named on the site with LinkedIn URLs for most of them. 0.75-0.9: the core facts are grounded on-site but one \
+area is weaker - contact only through a form, leaders named only in search results, or LinkedIn URLs missing \
+for some or all leaders. 0.5-0.75: only one on-site page was read, or there is no contact channel or no \
+leadership. 0.35-0.5: no on-site page could be read and the record rests on search snippets. Below 0.35: \
+almost nothing was retrieved.
 - confidence_rationale: one or two sentences naming the strongest evidence and the main gaps.
-- missing_fields: the fields you could not fill, e.g. "contact_points.emails", "key_leadership.linkedin_url".
+- missing_fields: the fields you could not fill, named by their path in this record (contact_points.emails, \
+key_leadership.linkedin_url ...).
 - sources_used: the dossier URLs you relied on and which fields each one supported.
 
 {_UNTRUSTED_RULES}"""
@@ -137,7 +140,9 @@ contact channels (e-mail addresses, contact or sales forms), and its founders an
 From the candidate list, return the URLs worth visiting, most valuable first, each with a page type, a \
 priority, and a short reason. Return at most twelve. Use only URLs from the list, copied exactly. Favour \
 about/company, team/leadership, contact, pricing, security/trust and customer pages; leave out blog posts, \
-documentation, changelogs, login or signup pages, and near-duplicates of a page you already selected.
+documentation, changelogs, login or signup pages, and near-duplicates of a page you already selected. \
+Press/newsroom, brand or media-kit, and legal/privacy pages are worth including too: they often list public \
+e-mail addresses (press@, legal@, privacy@) and the company's official names.
 
 {_UNTRUSTED_RULES}"""
 

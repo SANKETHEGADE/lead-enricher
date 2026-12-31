@@ -9,7 +9,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from lead_enricher.schemas import EnrichedDomainReport
+from lead_enricher.schemas import BatchRunOutput, EnrichedDomainReport
 from lead_enricher.scraper.cleaner import format_compression
 
 _STATUS_STYLE = {"success": "bold green", "partial_success": "bold yellow", "failed": "bold red"}
@@ -23,9 +23,8 @@ def _short(text: str, limit: int = 96) -> str:
 class RunReporter:
     """Writes the run log. All scraped strings are escaped so stray ``[brackets]`` cannot break markup."""
 
-    def __init__(self, console: Console | None = None, *, verbose: bool = False) -> None:
+    def __init__(self, console: Console | None = None) -> None:
         self.console = console or Console(highlight=False, soft_wrap=False)
-        self.verbose = verbose
 
     def _line(self, domain: str, tag: str, style: str, message: str) -> None:
         self.console.print(f"[dim]{escape(domain):<16}[/dim] [{style}]{tag:<9}[/{style}] {message}")
@@ -90,7 +89,8 @@ class RunReporter:
         )
 
     # -- summary ----------------------------------------------------------------------------------
-    def summary(self, reports: Sequence[EnrichedDomainReport], written: Sequence[str] = ()) -> None:
+    def summary(self, batch: BatchRunOutput, written: Sequence[str] = ()) -> None:
+        """Per-domain rows plus a TOTAL row whose duration is the batch wall clock (not the per-domain sum)."""
         table = Table(title="Lead enrichment summary", header_style="bold", title_style="bold cyan")
         table.add_column("Domain", no_wrap=True)
         table.add_column("Status", no_wrap=True)
@@ -100,10 +100,7 @@ class RunReporter:
         table.add_column("Est. Cost", justify="right")
         table.add_column("Confidence", justify="right")
         table.add_column("Duration", justify="right")
-        total_tokens = 0
-        total_cost = 0.0
-        total_duration = 0.0
-        for report in reports:
+        for report in batch.results:
             telemetry = report.telemetry
             tokens = (
                 telemetry.input_tokens
@@ -111,9 +108,6 @@ class RunReporter:
                 + telemetry.cache_read_tokens
                 + telemetry.cache_creation_tokens
             )
-            total_tokens += tokens
-            total_cost += telemetry.estimated_cost_usd
-            total_duration += telemetry.duration_seconds
             style = _STATUS_STYLE[report.status]
             table.add_row(
                 escape(report.lead.domain),
@@ -125,7 +119,11 @@ class RunReporter:
                 f"{report.lead.data_confidence_score:.2f}",
                 f"{telemetry.duration_seconds:.1f}s",
             )
-        if len(reports) > 1:
+        if len(batch.results) > 1:
+            totals = batch.totals
+            total_tokens = (
+                totals.input_tokens + totals.output_tokens + totals.cache_read_tokens + totals.cache_creation_tokens
+            )
             table.add_section()
             table.add_row(
                 "[bold]TOTAL[/bold]",
@@ -133,9 +131,9 @@ class RunReporter:
                 "",
                 "",
                 f"{total_tokens:,}",
-                f"${total_cost:.4f}",
+                f"${totals.estimated_cost_usd:.4f}",
                 "",
-                f"{total_duration:.1f}s",
+                f"{totals.duration_seconds:.1f}s",
             )
         self.console.print()
         self.console.print(table)

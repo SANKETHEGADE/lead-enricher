@@ -81,7 +81,9 @@ class CostTracker:
     search_calls: int = 0
     unpriced_models: set[str] = field(default_factory=set)
     late_recorded: int = 0
+    abandoned_calls: int = 0
     _pending: set[asyncio.Future[Any]] = field(default_factory=set)
+    _settled: bool = False
 
     def record(self, stage: str, model: str, usage: object | None) -> UsageRecord | None:
         """Add one response's ``usage``. Accepts the SDK ``Usage`` object or any object with the same fields."""
@@ -159,7 +161,8 @@ class CostTracker:
 
         def finished(done: asyncio.Future[R]) -> None:
             self._pending.discard(done)
-            if done.cancelled() or done.exception() is not None:
+            # After settle() the domain's report is being built: a straggler must not change its totals.
+            if self._settled or done.cancelled() or done.exception() is not None:
                 return
             self._record_late(stage, model, usage_of(done.result()))
 
@@ -175,14 +178,21 @@ class CostTracker:
         return sum(1 for task in self._pending if not task.done())
 
     async def settle(self, wait_s: float) -> int:
-        """Wait up to ``wait_s`` seconds for adopted calls; cancel the rest and return how many were abandoned."""
+        """Wait up to ``wait_s`` seconds for adopted calls; cancel the rest and return how many were abandoned.
+
+        After this, late completions are ignored (the totals are final) and ``abandoned_calls`` is set.
+        """
         pending = [task for task in self._pending if not task.done()]
         if pending and wait_s > 0:
             await asyncio.wait(pending, timeout=wait_s)
         abandoned = [task for task in pending if not task.done()]
+        self._settled = True
         for task in abandoned:
             task.cancel()
+        if abandoned:
+            await asyncio.wait(abandoned, timeout=0.5)  # let cancellation unwind their transports
         self._pending.clear()
+        self.abandoned_calls += len(abandoned)
         return len(abandoned)
 
     # -- totals -------------------------------------------------------------------------------

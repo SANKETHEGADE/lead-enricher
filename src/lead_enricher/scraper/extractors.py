@@ -56,7 +56,9 @@ _BARE_LINKEDIN_RE: Final[re.Pattern[str]] = re.compile(
 )
 _URL_TRAILING_JUNK: Final[str] = ".,;:!?)'\"*"
 
-PHONE_RE: Final[re.Pattern[str]] = re.compile(r"(?<![\w.])\+?\(?\d[\d\s().\-]{6,18}\d(?![\w.])")
+# A sentence-ending period may follow a number ("Call (415) 555-0100."); a dot-digit run (a version or an
+# address such as 1.2.3.4) may not, so a prefix of a longer dotted string is never taken for a phone.
+PHONE_RE: Final[re.Pattern[str]] = re.compile(r"(?<![\w.])\+?\(?\d[\d\s().\-]{6,18}\d(?![\w]|\.\d)")
 
 _LINKEDIN_HOST_RE: Final[re.Pattern[str]] = re.compile(r"^(?:[a-z]{2,3}\.)?linkedin\.com$")
 _GITHUB_RESERVED: Final[frozenset[str]] = frozenset(
@@ -74,6 +76,18 @@ _FACEBOOK_RESERVED: Final[frozenset[str]] = frozenset(
     {"sharer", "sharer.php", "share.php", "tr", "dialog", "plugins", "login.php", "policy.php", "help"}
 )
 _INSTAGRAM_RESERVED: Final[frozenset[str]] = frozenset({"p", "reel", "reels", "explore", "accounts", "stories"})
+# Single-segment YouTube paths that are pages or content, not a legacy vanity channel URL (youtube.com/acme).
+_YOUTUBE_RESERVED: Final[frozenset[str]] = frozenset(
+    {"watch", "shorts", "embed", "playlist", "results", "feed", "live", "redirect", "about", "premium", "t", "kids"}
+)
+# Hosts classify_social() knows (LinkedIn and *.slack.com are matched separately).
+_SOCIAL_HOSTS: Final[frozenset[str]] = frozenset(
+    {
+        "github.com", "twitter.com", "x.com", "mobile.twitter.com", "discord.gg", "discord.com", "youtube.com",
+        "m.youtube.com", "youtu.be", "facebook.com", "m.facebook.com", "fb.com", "instagram.com",
+    }
+)  # fmt: skip
+_APOSTROPHES: Final[dict[int, str]] = str.maketrans({"\u2018": "'", "\u2019": "'"})
 
 
 def unescape_markup(text: str) -> str:
@@ -192,11 +206,14 @@ def classify_social(url: str) -> str | None:
     if host == "github.com":
         return "github" if first and first not in _GITHUB_RESERVED else None
     if host in ("twitter.com", "x.com", "mobile.twitter.com"):
-        return "x" if first and first not in _X_RESERVED else None
+        # A tweet (x.com/acme/status/123) is content, not the company's channel.
+        tweet = len(segments) > 1 and segments[1].lower() in ("status", "statuses")
+        return "x" if first and first not in _X_RESERVED and not tweet else None
     if host == "discord.gg" or (host == "discord.com" and first in ("invite", "servers")):
         return "discord" if segments else None
     if host in ("youtube.com", "m.youtube.com"):
-        return "youtube" if first.startswith("@") or first in ("c", "channel", "user") else None
+        vanity = len(segments) == 1 and first not in _YOUTUBE_RESERVED  # legacy custom URL: youtube.com/acme
+        return "youtube" if first.startswith("@") or first in ("c", "channel", "user") or vanity else None
     if host in ("facebook.com", "m.facebook.com", "fb.com"):
         return "facebook" if first and first not in _FACEBOOK_RESERVED else None
     if host == "instagram.com":
@@ -204,6 +221,15 @@ def classify_social(url: str) -> str | None:
     if host == "join.slack.com" or (host.endswith(".slack.com") and first in ("join", "signup")):
         return "slack"
     return None
+
+
+def is_social_host(url: str) -> bool:
+    """Whether ``url`` is on a social network :func:`classify_social` knows, whatever its path."""
+    try:
+        host = (urlsplit(url if "://" in url else f"https://{url}").hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return False
+    return bool(_LINKEDIN_HOST_RE.match(host)) or host in _SOCIAL_HOSTS or host.endswith(".slack.com")
 
 
 def phone_digits(value: str) -> str:
@@ -225,7 +251,8 @@ def extract_phones(text: str) -> list[str]:
 
 
 def fold_text(text: str) -> str:
-    """Lower-case, strip accents and collapse whitespace - the normal form for name/phrase matching."""
-    decomposed = unicodedata.normalize("NFKD", text)
+    """Lower-case, strip accents, straighten curly apostrophes (U+2018/U+2019) and collapse whitespace - the
+    normal form for name/phrase matching."""
+    decomposed = unicodedata.normalize("NFKD", text.translate(_APOSTROPHES))
     stripped = "".join(char for char in decomposed if not unicodedata.combining(char))
     return re.sub(r"\s+", " ", stripped).strip().lower()

@@ -22,7 +22,7 @@ from collections.abc import Callable
 import anthropic
 from anthropic.types import MessageParam, TextBlockParam, ToolParam, ToolResultBlockParam, ToolUseBlock
 
-from lead_enricher.agent.gemini import GeminiClient, run_gemini_navigator
+from lead_enricher.agent.gemini import GeminiClient, run_gemini_navigator, transient_backoff
 from lead_enricher.agent.llm import FatalAPIError, LLMClient, cached_system, describe_api_error
 from lead_enricher.agent.state import ResearchState
 from lead_enricher.agent.types import (
@@ -132,6 +132,7 @@ class Navigator:
                 state.warn(f"navigator API error: {describe_api_error(exc)}")
                 if consecutive_errors >= settings.max_consecutive_errors:
                     return NavigatorOutcome("errors", state.steps_taken, "API errors")
+                await transient_backoff(consecutive_errors, deadline - self._clock())
                 continue
 
             tracker.record("navigator", model, response.usage)

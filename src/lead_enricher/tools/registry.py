@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Final, Literal
@@ -23,7 +24,13 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from lead_enricher.agent.errors import FatalAPIError
 from lead_enricher.agent.state import Conclusion, FetchFailure, PageRecord, ResearchState, SearchRecord
 from lead_enricher.config import Settings
-from lead_enricher.evidence import render_page_observation, render_search_block
+from lead_enricher.evidence import (
+    is_abbreviated_name,
+    llms_txt_preamble,
+    profile_title_name,
+    render_page_observation,
+    render_search_block,
+)
 from lead_enricher.observability.console import RunReporter
 from lead_enricher.observability.cost_tracker import CostTracker
 from lead_enricher.prompts import wrap_untrusted
@@ -35,10 +42,11 @@ from lead_enricher.scraper.discovery import (
     build_candidates,
     classify_path,
     probe_high_signal_paths,
-    read_text_resources,
+    read_child_sitemaps,
+    read_root_resources,
 )
 from lead_enricher.scraper.extractors import extract_emails
-from lead_enricher.scraper.urls import canonical_key
+from lead_enricher.scraper.urls import brand_label, canonical_key
 from lead_enricher.tools.search import SearchClient
 
 TriageFn = Callable[[str, list[Candidate]], Awaitable[list[Candidate] | None]]
@@ -52,6 +60,11 @@ _FORBIDDEN_SCHEMA_KEYWORDS: Final[frozenset[str]] = frozenset({"minimum", "maxim
 _EMAIL_PAGE_TYPES: Final[frozenset[str]] = frozenset({"contact", "legal", "security", "press", "about"})
 _LEADERSHIP_PAGE_TYPES: Final[frozenset[str]] = frozenset({"leadership", "team", "about"})
 _GATE_MIN_SECONDS: Final[float] = 25.0
+# Words that show a page actually names leaders, not merely that its path looks like /about.
+_LEADER_ROLE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:co-?founders?|founders?|ceo|cto|coo|cfo|chief [a-z]+ officer|president|managing director)\b",
+    re.IGNORECASE,
+)
 
 TOOL_DEFINITIONS: Final[tuple[ToolParam, ...]] = (
     {
@@ -298,10 +311,9 @@ class ToolExecutor:
                 productive=False,
             )
         scope = state.scope
-        resources = await read_text_resources(self._fetcher, scope)
+        resources = await read_root_resources(self._fetcher, scope)
         if self._settings.respect_robots_txt and resources.robots is not None:
             scope.robots = resources.robots
-        notes = list(resources.notes)
 
         homepage_url = f"{scope.preferred_origin}/"
         homepage_section: str
@@ -338,6 +350,9 @@ class ToolExecutor:
                 homepage_links = page.harvest.internal_links
                 homepage_url = page.url
 
+        # Child sitemaps are filtered by the scope the homepage settled (a redirect to the real origin).
+        await read_child_sitemaps(self._fetcher, scope, resources)
+        notes = list(resources.notes)
         if resources.llms_text:
             self._record_llms_txt(resources.llms_url, resources.llms_text)
 
@@ -354,7 +369,7 @@ class ToolExecutor:
             limit=self._settings.triage_candidate_limit,
         )
         triaged = False
-        if self._triage is not None and len(candidates) > 6:
+        if self._triage is not None and len(candidates) > self._settings.site_map_candidate_limit:
             ranked = await self._triage(state.domain, candidates)
             if ranked:
                 candidates = ranked
@@ -389,14 +404,19 @@ class ToolExecutor:
             f"status: {'ok' if homepage_status == 'ok' else 'partial'}",
             f"domain: {state.domain}",
             f"sitemap_urls_found: {site_map.sitemap_url_count}",
-            f"llms_txt: {'found - its summary is stored as evidence' if site_map.llms_txt_found else 'not found'}",
+            f"llms_txt: {'found - stored in full as evidence' if site_map.llms_txt_found else 'not found'}",
             f"robots_txt: {'found' if site_map.robots_found else 'not found'}",
         ]
+        preamble = llms_txt_preamble(resources.llms_text, state.estimator) if resources.llms_text else ""
         if site_map.blocked:
             parts.append(
                 "note: the homepage is blocked by bot protection. Do not retry it. Try the candidates below "
                 "once at most, then rely on search_external_web."
             )
+        if preamble:
+            parts.append("")
+            parts.append("== llms.txt (opening) ==")
+            parts.append(wrap_untrusted(preamble, source_type="on_site", kind="llms_txt", url=resources.llms_url))
         parts.append("")
         parts.append("== homepage ==")
         parts.append(homepage_section)
@@ -625,6 +645,9 @@ class ToolExecutor:
         ) or any(extract_emails(f"{hit.title} {hit.snippet}") for hit in state.search_hits)
         if not has_email:
             gaps.append(("a public contact e-mail address", _EMAIL_PAGE_TYPES))
+        # A /company or /about path alone is not leadership evidence: the page must link profiles, carry a
+        # JSON-LD Person or name leader roles. A LinkedIn result only counts when its title spells out a full
+        # name ("Jordan D." still leaves the verifier without a name it can ground).
         has_leadership = (
             any(
                 page.harvest is not None
@@ -634,44 +657,70 @@ class ToolExecutor:
                 )
                 for page in state.html_pages
             )
-            or any(classify_path(page.url)[0] in _LEADERSHIP_PAGE_TYPES for page in state.html_pages)
-            or any("linkedin.com/in/" in hit.url for hit in state.search_hits)
+            or any(
+                classify_path(page.url)[0] in _LEADERSHIP_PAGE_TYPES and _LEADER_ROLE_RE.search(page.markdown)
+                for page in state.html_pages
+            )
+            or any(_names_full_profile(hit.url, hit.title) for hit in state.search_hits)
         )
         if not has_leadership:
             gaps.append(("founder or executive names", _LEADERSHIP_PAGE_TYPES))
         return gaps
 
     def _conclude_pushback(self) -> ToolOutcome | None:
-        """Refuse an early conclude once, when cheap, targeted pages could still fill a core gap."""
+        """Refuse an early conclude once, when cheap targeted pages - or, failing those, searches - could fill a gap."""
         state = self._state
         if not self._settings.conclude_gate or state.conclude_pushbacks or state.site_map is None:
             return None
         seconds_left = state.seconds_remaining
-        if state.steps_remaining < 2 or state.pages_remaining < 1 or state.fetch_attempts_remaining < 1:
+        if state.steps_remaining < 2:
             return None
         if seconds_left is not None and seconds_left < _GATE_MIN_SECONDS:
             return None
         gaps = self.research_gaps()
-        wanted = frozenset().union(*(types for _, types in gaps)) if gaps else frozenset()
-        suggestions = [
-            candidate.url
-            for candidate in state.site_map.candidates
-            if candidate.page_type in wanted
-            and canonical_key(candidate.url) not in state.visited_keys
-            and state.scope.check(candidate.url).allowed
-        ][:3]
-        if not gaps or not suggestions:
+        if not gaps:
+            return None
+        wanted = frozenset().union(*(types for _, types in gaps))
+        suggestions: list[str] = []
+        if state.pages_remaining >= 1 and state.fetch_attempts_remaining >= 1:
+            suggestions = [
+                candidate.url
+                for candidate in state.site_map.candidates
+                if candidate.page_type in wanted
+                and canonical_key(candidate.url) not in state.visited_keys
+                and state.scope.check(candidate.url).allowed
+            ][:3]
+        missing = " and ".join(label for label, _ in gaps)
+        if suggestions:
+            detail = (
+                f"detail: the evidence still lacks {missing}, and budget remains. These unvisited candidate pages "
+                f"usually hold it: {', '.join(suggestions)}. Fetch them in one turn (in parallel), then call "
+                "conclude_research. This check runs only once; if the pages do not help, conclude next turn."
+            )
+        elif self._search is not None and state.searches_remaining > 0:
+            queries = self._gap_queries(gaps)
+            detail = (
+                f"detail: the evidence still lacks {missing}, no unvisited candidate page is likely to hold it, "
+                f"and search budget remains. Run search_external_web with short unquoted queries such as "
+                f"{' / '.join(queries)}, then call conclude_research. This check runs only once."
+            )
+        else:
             return None
         state.conclude_pushbacks += 1
-        missing = " and ".join(label for label, _ in gaps)
         self._reporter.tool(state.domain, CONCLUDE, f"pushed back once: still missing {missing}", ok=False)
-        return ToolOutcome(
-            "status: not_yet\n"
-            f"detail: the evidence still lacks {missing}, and budget remains. These unvisited candidate pages "
-            f"usually hold it: {', '.join(suggestions)}. Fetch them in one turn (in parallel), then call "
-            "conclude_research. This check runs only once; if the pages do not help, conclude next turn.",
-            productive=True,
-        )
+        return ToolOutcome(f"status: not_yet\n{detail}", productive=True)
+
+    def _gap_queries(self, gaps: list[tuple[str, frozenset[str]]]) -> list[str]:
+        brand = brand_label(self._state.domain).replace("-", " ")
+        queries: list[str] = []
+        for label, types in gaps:
+            if types == _LEADERSHIP_PAGE_TYPES:
+                queries.append(f"{brand} founders CEO")
+            elif types == _EMAIL_PAGE_TYPES:
+                queries.append(f"{brand} contact email")
+            else:
+                queries.append(f"{brand} {label}")
+        return queries
 
     def _conclude(self, tool_input: ConcludeInput) -> ToolOutcome:
         pushback = self._conclude_pushback()
@@ -684,3 +733,11 @@ class ToolExecutor:
         )
         self._reporter.tool(self._state.domain, CONCLUDE, tool_input.summary)
         return ToolOutcome("status: concluded\ndetail: research phase closed; extraction starts now.", concluded=True)
+
+
+def _names_full_profile(url: str, title: str) -> bool:
+    """A personal LinkedIn result whose title opens with a full (not abbreviated) name."""
+    if "linkedin.com/in/" not in url.lower():
+        return False
+    name = profile_title_name(title)
+    return name is not None and not is_abbreviated_name(name)

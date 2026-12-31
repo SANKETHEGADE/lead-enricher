@@ -93,6 +93,31 @@ def test_scope_allows_the_domain_and_its_subdomains_only() -> None:
 
 
 @pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("about.html", "https://postman.com/about.html"),
+        ("index.htm", "https://postman.com/index.htm"),
+        ("contact.php?ref=nav", "https://postman.com/contact.php"),
+        ("Default.ASPX", "https://postman.com/Default.ASPX"),
+        ("page.jsp#team", "https://postman.com/page.jsp"),
+        ("company/about.html", "https://postman.com/company/about.html"),
+    ],
+)
+def test_bare_page_filenames_resolve_as_paths_not_hosts(raw: str, expected: str) -> None:
+    scope = DomainScope("postman.com")
+
+    assert scope.resolve(raw) == expected
+    assert scope.check(raw).allowed  # previously "about.html" was read as a host and refused as out of scope
+
+
+def test_schemeless_hosts_are_still_resolved_as_urls() -> None:
+    scope = DomainScope("postman.com")
+
+    assert scope.resolve("www.postman.com/about.html") == "https://www.postman.com/about.html"
+    assert scope.check("evil.com/contact.php").reason == "out_of_scope_domain"
+
+
+@pytest.mark.parametrize(
     ("url", "reason"),
     [
         ("https://evil.com/about", "out_of_scope_domain"),

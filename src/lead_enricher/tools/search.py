@@ -31,10 +31,16 @@ _MAX_TITLE_CHARS: Final[int] = 140
 _PROTECTED_WORDS_RE: Final[re.Pattern[str]] = re.compile(
     r"LinkedIn|YouTube|GitHub|GitLab|PayPal|TikTok|WhatsApp|PostgreSQL|MySQL|GraphQL|OpenAI|HubSpot|JavaScript|"
     r"TypeScript|SaaS|PaaS|iOS|macOS|DevOps|WordPress|DeepMind|PlayStation|SoundCloud|DoorDash|SpaceX|FinTech|"
-    r"eCommerce|iPhone|eBay|OAuth|NoSQL|DynamoDB|MongoDB|BigQuery|CloudFlare|DataDog|ClickHouse|SendGrid"
+    r"eCommerce|iPhone|eBay|OAuth|NoSQL|DynamoDB|MongoDB|BigQuery|CloudFlare|DataDog|ClickHouse|SendGrid|IaaS|"
+    r"BaaS|DaaS"
 )
-_GLUED_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[a-z0-9)\].!?])(?=[A-Z][a-z])|(?:\.\.\.|…)(?=[A-Z])")
+# A capitalised word glued on ("LinkedInBob"), a one-letter word glued on ("LinkedInI am", "LinkedInA guide";
+# never "U.S.A " or an acronym such as "APIs"), or an ellipsis glued to a capital ("...Bob").
+_GLUED_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<=[a-z0-9)\].!?])(?=[A-Z][a-z])|(?<=[a-z0-9)\]])(?=[IA]\s|I['’][a-z])|(?:\.\.\.|…)(?=[A-Z])"
+)
 _TITLE_SEPARATOR_RE: Final[re.Pattern[str]] = re.compile(r"\s[-|·–—]\s")
+_MAX_DDGS_THREADS: Final[int] = 2
 
 
 class SearchProviderError(Exception):
@@ -76,7 +82,8 @@ def clean_title(value: object) -> str:
     """Normalise a result title and cut it at the first point where a second title was glued on.
 
     A boundary is a lower-case letter, digit or closing punctuation immediately followed by a capitalised
-    word ("LinkedInBob"), or an ellipsis glued to one ("...Bob"). It only counts when the text before it
+    word ("LinkedInBob") or by the one-letter words "I" / "A" ("LinkedInI am ..."), or an ellipsis glued
+    to a capital ("...Bob"). Acronyms ("API", "CTO") are never split. It only counts when the text before it
     already looks like a complete title (it contains a " - " / " | " separator) and it is not inside a
     camel-case brand such as LinkedIn or GitHub, or a Mc/Mac surname.
     """
@@ -168,7 +175,10 @@ class DuckDuckGoProvider:
     """Zero-key fallback using the ``ddgs`` package (synchronous, so each attempt runs in a worker thread).
 
     ``backends`` are ``ddgs`` engine names tried in order until one returns rows; all attempts together
-    stay within about twice the per-query timeout.
+    stay within about twice the per-query timeout, and each attempt's own ``DDGS`` timeout is bounded by
+    what is left of that budget. ``ddgs`` is synchronous, so at most ``_MAX_DDGS_THREADS`` queries of one
+    provider run in worker threads at a time (parallel tool calls and backfill searches would otherwise pile
+    up threads that outlive their timeouts).
     """
 
     name = "duckduckgo"
@@ -176,11 +186,15 @@ class DuckDuckGoProvider:
     def __init__(self, timeout_s: float, backends: tuple[str, ...] = ("auto",)) -> None:
         self._timeout = timeout_s
         self._backends = backends or ("auto",)
+        self._threads = asyncio.Semaphore(_MAX_DDGS_THREADS)
 
-    def _search_sync(self, query: str, max_results: int, backend: str = "auto") -> list[dict[str, Any]]:
+    def _search_sync(
+        self, query: str, max_results: int, backend: str = "auto", timeout_s: float | None = None
+    ) -> list[dict[str, Any]]:
         from ddgs import DDGS
 
-        return list(DDGS(timeout=max(1, int(self._timeout))).text(query, max_results=max_results, backend=backend))
+        timeout = max(1, int(timeout_s if timeout_s is not None else self._timeout))
+        return list(DDGS(timeout=timeout).text(query, max_results=max_results, backend=backend))
 
     async def search(self, query: str, max_results: int) -> list[SearchHit]:
         deadline = time.monotonic() + self._timeout * (1 if len(self._backends) == 1 else 2) + 2
@@ -191,22 +205,41 @@ class DuckDuckGoProvider:
                 failures.append(f"{backend}: skipped (time budget spent)")
                 break
             try:
-                rows = await asyncio.wait_for(
-                    asyncio.to_thread(self._search_sync, query, max_results, backend), timeout=remaining
-                )
+                await asyncio.wait_for(self._threads.acquire(), timeout=remaining)
+            except TimeoutError:
+                failures.append(f"{backend}: skipped (no free search thread)")
+                break
+            remaining = deadline - time.monotonic()
+            attempt_s = max(1.0, min(self._timeout, remaining))
+            worker = asyncio.ensure_future(asyncio.to_thread(self._search_sync, query, max_results, backend, attempt_s))
+            worker.add_done_callback(self._release_thread)  # held until the thread really ends
+            try:
+                rows = await asyncio.wait_for(asyncio.shield(worker), timeout=max(0.5, remaining))
             except TimeoutError:
                 failures.append(f"{backend}: timed out")
                 continue
             except Exception as exc:  # ddgs raises its own hierarchy plus transport errors
-                failures.append(f"{backend}: {type(exc).__name__}: {str(exc)[:120]}")
+                detail = str(exc)
+                if "no results found" in detail.lower():
+                    failures.append(f"{backend}: no results")
+                else:
+                    failures.append(f"{backend}: {type(exc).__name__}: {detail[:120]}")
                 continue
             hits = _hits_from_rows(rows, self.name, url_key="href", snippet_key="body", max_results=max_results)
             if hits:
                 return hits
             failures.append(f"{backend}: no results")
+        if failures and all(failure.endswith(": no results") for failure in failures):
+            engines = ", ".join(failure.split(": ", 1)[0] for failure in failures)
+            raise SearchProviderError(f"duckduckgo: no results ({engines})")
         if len(self._backends) == 1 and failures:
             raise SearchProviderError(f"duckduckgo: {failures[0].split(': ', 1)[1]}")
         raise SearchProviderError(f"duckduckgo: {'; '.join(failures)}"[:400])
+
+    def _release_thread(self, worker: asyncio.Future[list[dict[str, Any]]]) -> None:
+        self._threads.release()
+        if not worker.cancelled():
+            worker.exception()  # an abandoned attempt's error is already reported; don't log it as unhandled
 
 
 class SearchClient:

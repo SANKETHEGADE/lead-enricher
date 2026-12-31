@@ -16,9 +16,9 @@ python -m lead_enricher postman.com supabase.com vapi.ai --csv output.csv
 | --- | --- | --- |
 | Browse real company sites | `scraper/browser.py` | One shared Chromium process; an isolated `BrowserContext` per domain; plain-HTTP fallback when Chromium is unavailable or a navigation times out. |
 | **Bonus: Playwright + two-pass DOM compression** | `scraper/cleaner.py` | **Pass 1** harvests every contact signal from the *full* DOM (nav, footer, JSON-LD, inline JSON): e-mails, phones, LinkedIn/social links, zone-tagged links. **Pass 2** removes scripts, styles, SVG, hidden nodes, consent banners and nav chrome, then renders compact Markdown that keeps headings, lists and pricing tables. Cross-page block de-duplication and a keyword-weighted token budget follow. Raw versus clean sizes are reported per page. |
-| **Bonus: bounded agentic tool loop** | `agent/navigator.py`, `agent/gemini.py`, `tools/registry.py` | The model (Claude or Gemini) picks pages and decides when to stop. Python enforces `max_steps`, `max_pages`, `max_fetch_attempts`, `max_searches`, a wall-clock `domain_timeout_s` and `max_consecutive_errors`. Four strict-schema tools: `discover_site_map`, `fetch_page_playwright`, `search_external_web`, `conclude_research`. An early `conclude_research` is pushed back **once** when e-mail or leadership evidence is missing and budget plus relevant unvisited pages remain. Tools from a truncated turn (`max_tokens`, safety stop, schema failure) never run. |
-| **Bonus: external search fallback with provenance** | `tools/search.py`, `agent/verifier.py`, `agent/orchestrator.py` | Tavily → SerpAPI → DuckDuckGo (`ddgs`, no key; engines `auto,google,mojeek,brave,bing` tried in order because single engines are flaky). Each hit keeps its source URL, and titles glued together by the engine parser are split. After extraction, up to `LINKEDIN_BACKFILL_SEARCHES` targeted `"<name>" <company> LinkedIn` queries run for grounded leaders without a profile. Every leader and LinkedIn URL is labelled `on_site` or `external_search`, recomputed from where the evidence actually appears. |
-| **Bonus: per-domain token and cost tracking** | `observability/cost_tracker.py`, `config.py` | Exact `Decimal` cost from each response's `usage`: uncached input, output, 5-minute and 1-hour cache writes, cache reads, the Haiku long-context multiplier and an optional per-search fee. Costs are broken down by stage (`triage`, `navigator`, `extractor`, `repair`, `search`). A model call that outlives its deadline is not cancelled mid-flight; its usage is recorded when it finishes (stage `<stage>_late`), and a call still running 10 s later is reported as abandoned rather than silently uncounted. |
+| **Bonus: bounded agentic tool loop** | `agent/navigator.py`, `agent/gemini.py`, `tools/registry.py` | The model (Claude or Gemini) picks pages and decides when to stop. Python enforces `max_steps`, `max_pages`, `max_fetch_attempts`, `max_searches`, a wall-clock `domain_timeout_s` and `max_consecutive_errors`. Four strict-schema tools: `discover_site_map`, `fetch_page_playwright`, `search_external_web`, `conclude_research`. An early `conclude_research` is pushed back **once** when e-mail or leadership evidence is missing: towards relevant unvisited pages while page budget remains, otherwise towards one targeted search (`<company> founders CEO`, `<company> contact email`) while search budget remains. Leadership counts as found only when a leadership page actually names a role, or a search hit shows a full-name LinkedIn profile. Site-map triage runs only when the candidates exceed `SITE_MAP_CANDIDATE_LIMIT`, makes one bounded 15 s call, and tops up its picks with the best remaining heuristic candidates. Tools from a truncated turn (`max_tokens`, safety stop, schema failure) never run. |
+| **Bonus: external search fallback with provenance** | `tools/search.py`, `agent/verifier.py`, `agent/orchestrator.py` | Tavily → SerpAPI → DuckDuckGo (`ddgs`, no key; engines `auto,google,mojeek,brave,bing` tried in order because single engines are flaky, each attempt time-boxed, at most two worker threads at once, and repeated "no results" errors collapsed into one short message). Each hit keeps its source URL, and titles glued together by the engine parser are split. Before extraction, when the evidence holds fewer than two full-name leader profiles or a LinkedIn title abbreviates a surname ("Jordan D."), one unquoted `<company> founders CEO` query adds press and about-page hits to the dossier. After extraction, when a drafted leader's full name is missing from the evidence but their first name or a fitting LinkedIn slug is in company-affiliated evidence (or fewer than two leaders are grounded), up to `LEADER_CONFIRMATION_SEARCHES` (default 2) non-LinkedIn `"<name>" <company>` / `<company> founders CEO` queries look for a page that prints the full name, so a surname a LinkedIn title abbreviates can still be verified verbatim; a quoted query with no hits is retried once without quotes. A name the draft itself abbreviates is never completed by guesswork. Then up to `LINKEDIN_BACKFILL_SEARCHES` targeted `"<name>" <company> LinkedIn` queries run for grounded leaders without a profile. Every leader and LinkedIn URL is labelled `on_site` or `external_search`, recomputed from where the evidence actually appears. |
+| **Bonus: per-domain token and cost tracking** | `observability/cost_tracker.py`, `config.py` | Exact `Decimal` cost from each response's `usage`: uncached input, output, 5-minute and 1-hour cache writes, cache reads, the Haiku long-context multiplier and an optional per-search fee. Costs are broken down by stage (`triage`, `navigator`, `extractor`, `repair`, `search`). A model call that outlives its deadline is not cancelled mid-flight; its usage is recorded when it finishes (stage `<stage>_late`), and a call still running 10 s later is cancelled and reported as abandoned rather than silently uncounted (`telemetry.late_calls`, `telemetry.abandoned_calls`). Each model call is also bounded at the SDK level (per-request timeout, no hidden SDK retries), and Gemini's `tool_use_prompt_token_count` is billed as input. |
 | Structured, validated output | `schemas.py`, `output.py` | Pydantic v2 contracts. Structured outputs (`output_config.format`) are used for the draft. `output.json` is written atomically and re-validated from disk. |
 | Two-sentence company overview | `text.py`, `schemas.py`, `agent/verifier.py` | An abbreviation-aware sentence counter (`Inc.`, `U.S.`, initials) that still ends a sentence at "… Series A. It …". `schemas.py` enforces the exact two-sentence contract and rejects anything else. `agent/verifier.py` checks the 50-word cap (`OVERVIEW_MAX_WORDS`) with at most one repair call, and flags an overview that is still over the cap in the domain's warnings. |
 | Failure isolation | `agent/orchestrator.py` | A timeout, bot block, API error or unexpected exception gives that domain a `failed` or `partial_success` report, and the batch continues. |
@@ -52,9 +52,12 @@ flowchart LR
     COST --> OUT
 ```
 
-Per domain: **research** (navigator loop) → **extract** (one structured-output call, retried once on a
-recoverable failure) → **LinkedIn backfill** (optional targeted searches) → **verify** (deterministic; at most
-one overview-repair call) → **report** (checkpointed to `<output>.partial.jsonl` as each domain finishes).
+Per domain: **research** (navigator loop) → **pre-extraction leader search** (optional) → **extract** (one
+structured-output call, retried once on a recoverable failure) → **leader confirmation + LinkedIn backfill**
+(optional, bounded searches) → **verify** (deterministic; at most one overview-repair call) → **report**
+(checkpointed to `<output>.partial.jsonl` as each domain finishes). Everything after research shares one
+`EXTRACTION_TIMEOUT_S` deadline. An optional search is skipped when less than 15 s of it remain and is
+abandoned early enough to leave 10 s, so a slow search engine can never cost the extracted draft.
 
 ## Engineering and resilience notes
 
@@ -75,12 +78,13 @@ pivots to `llms.txt`, the sitemap or external search.
 
 **Evidence verifier (`EvidenceIndex`).** After extraction, a deterministic pass builds a verbatim index of
 every fetched page and search hit. It removes and logs any e-mail, phone, social URL, contact-form URL or
-LinkedIn URL that is not in that index, and drops leaders whose names never appear. A leader, e-mail address
-or social URL found only in search results must appear in a hit that also mentions the company, so a namesake
-or another company's contact is not accepted. Phones match exactly, or national against international form
-when both are full numbers. A 7-digit fragment never matches a longer number, and when both sides spell out
-a country code the codes must agree. A phone is published as the evidence writes it (in E.164 when that
-spelling has an explicit country code), never with a country code the model added.
+LinkedIn URL that is not in that index, and drops leaders whose names never appear. A leader, e-mail address,
+phone or social URL found only in search results must appear in a hit that also mentions the company, so a
+namesake or another company's contact is not accepted. A company term of five letters or fewer (`vapi`) must
+appear as a whole word, so it never matches inside "vapid" or "rapid". Phones match exactly, or national
+against international form when both are full numbers. A 7-digit fragment never matches a longer number, and
+when both sides spell out a country code the codes must agree. A phone is published as the evidence writes it
+(in E.164 when that spelling has an explicit country code), never with a country code the model added.
 
 A LinkedIn URL is kept only under one of these rules:
 
@@ -128,7 +132,8 @@ loopback proxy. It resolves each host, refuses the connection unless every resol
 routable and the port is 80/443, and pins the socket to the address it checked, which closes the DNS
 rebinding window. A real-Chromium test (`tests/test_browser.py`) shows that a redirect into a host resolving
 to a refused address never reaches the target. `NETWORK_GUARD=false` turns the second layer off, for
-example behind a corporate proxy. Guarded clients ignore `HTTP(S)_PROXY`.
+example behind a corporate proxy. Guarded clients ignore `HTTP(S)_PROXY`. Chromium is launched with
+`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, so WebRTC can't send UDP around the proxy.
 
 **Crawler identity.** The user agent is a browser-compatible string plus an explicit `LeadEnricher/1.0`
 token, and `robots.txt` groups for `LeadEnricher` take precedence over `*`.
@@ -168,14 +173,16 @@ Copy-Item .env.example .env         # then set ANTHROPIC_API_KEY in .env
 # Linux / macOS
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt && pip install -e .
-python -m playwright install chromium
+python -m playwright install chromium   # on a fresh Linux box: python -m playwright install --with-deps chromium
 cp .env.example .env               # then set ANTHROPIC_API_KEY in .env
 ```
 
 `.env` is git-ignored. Set either `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` (`LLM_PROVIDER=auto` detects which key is
 configured, or force one with `--provider anthropic|gemini`). `TAVILY_API_KEY` and `SERPAPI_API_KEY` are
 optional, because DuckDuckGo needs no key. Models, effort levels and loop budgets can all be overridden there;
-`.env.example` shows the defaults.
+`.env.example` shows the defaults. Its Claude model overrides (`NAVIGATOR_MODEL` …) are commented out, and a
+Claude model id is never sent to Gemini: with the Gemini provider, a `claude-*` override falls back to the
+matching `GEMINI_*_MODEL`.
 
 ## CLI
 
@@ -189,16 +196,18 @@ With no domains it runs the default targets: `postman.com supabase.com vapi.ai`.
 | --- | --- | --- |
 | `[DOMAINS]...` / `--domains`, `-d` | defaults above | Domains, URLs also accepted (`https://www.Postman.com/pricing` → `postman.com`). `--domains` takes comma- or space-separated lists and can be repeated. Duplicates are removed. A non-public target exits with code 2. |
 | `--output`, `-o` | `output.json` | JSON report path (written atomically, then re-validated). |
-| `--csv PATH` | off | Also write a flat CSV. Cells are protected against spreadsheet formula injection. |
-| `--high-precision` | off | Run the final extraction on the provider's high-precision model (`claude-opus-5-6` / `gemini-3.8-flash`) at `high` effort. The CLI warns if the configured high-precision model equals the extractor model. |
+| `--csv PATH` | off | Also write a flat CSV, one row per domain, with the `verifier_stripped` and `text_resources_read` telemetry columns. Cells are protected against spreadsheet formula injection. Both files are written atomically (a temporary file, then a rename). |
+| `--high-precision` | off | Run the final extraction on the provider's high-precision model (`claude-opus-5-6` / `gemini-3.8-flash`) at `high` effort. That model gets one attempt of at most `min(80 s, 0.55 × EXTRACTION_TIMEOUT_S)`; if it fails or times out, the standard extractor finishes the job within the remaining budget, the domain's warnings say so, and `telemetry.models` names both (`extractor` = the model whose draft was used, `high_precision_attempted`). The overview repair always runs on the standard extractor. The CLI warns if the configured high-precision model equals the extractor model. |
 | `--provider`, `-p` | `auto` | LLM backend: `auto`, `anthropic`, or `gemini`. |
 | `--no-search` | off | Disable `search_external_web` and use on-site evidence only. |
 | `--concurrency N` | `1` | Domains processed in parallel (1–8). |
 | `--max-steps N` / `--max-pages N` | `8` / `6` | Model turns and pages per domain. |
 | `--timeout SECONDS` | `120` | Research time budget per domain. |
+| `--version` | | Print the version and exit. |
 
-Exit codes: `0` when at least one domain produced a record, `1` when every domain failed, `2` for invalid
-input or missing credentials, `130` after Ctrl+C. Each finished domain is appended to
+Exit codes: `0` when at least one domain produced a record, `1` when every domain failed or an output file
+could not be written (for example, it is open in Excel; the checkpoint is kept), `2` for invalid input, an
+invalid setting in `.env` or the environment, or missing credentials, `130` after Ctrl+C. Each finished domain is appended to
 `<output>.partial.jsonl` as it completes. On Ctrl+C the finished records are written to the JSON (and CSV)
 output, and the checkpoint is removed after a successful write.
 
@@ -222,11 +231,11 @@ results[]: EnrichedDomainReport
     data_confidence_score (0–1, capped by verifier ceilings), confidence_rationale
     missing_fields[], sources_used[{url, source_type, title, used_for}]
   optimization_metrics: raw_html_bytes, clean_markdown_chars, reduction_pct,
-                        raw/clean token estimates, per-page breakdown
+                        raw/clean token estimates, per-page breakdown (HTML pages only)
   telemetry: pages_visited (HTML pages), text_resources_read (llms.txt), search_queries_run,
              steps_taken, token counts (all LLM calls), estimated_cost_usd, cost_by_stage_usd,
              duration_seconds, visited_urls, search_queries, verifier_stripped,
-             unverified_claims, errors_or_warnings, models
+             unverified_claims, errors_or_warnings, models, late_calls, abandoned_calls
 ```
 
 `success` requires a valid two-sentence overview, an ICP, at least one verified contact channel (e-mail or
@@ -239,37 +248,53 @@ Tokens for a model missing from that table are still counted, and a warning is a
 
 ## Verified live benchmark
 
-Figures copied from the `output.json` of one live run of `python -m lead_enricher --csv output.csv` on
-the default targets (`generated_at` 2026-12-30T05:12:32+00:00). Gemini provider, with `gemini-3.5-flash-lite`
-as navigator, extractor and triage model. DuckDuckGo search, default budgets (8 steps, 6 pages, 3 searches
-and 120 s per domain, plus up to 2 LinkedIn backfill searches), pricing snapshot 2026-12-10. Tokens = input +
+Figures copied from the `output.json` of one live run of `python -m lead_enricher --high-precision --csv
+output.csv` on the default targets (`generated_at` 2026-12-31T05:32:17+00:00). Gemini provider:
+`gemini-3.5-flash-lite` as navigator, extractor and triage model, `gemini-3.8-flash` as the high-precision
+extractor. DuckDuckGo search, default budgets (8 steps, 6 pages, 3 searches and 120 s per domain, plus up
+to 2 leader-confirmation and 2 LinkedIn backfill searches), pricing snapshot 2026-12-10. Tokens = input +
 output + cache-read + cache-creation, summed the same way as the CLI summary table.
 
 | Domain | Status | Pages | Searches | DOM compression | Tokens | Est. cost (USD) | Confidence |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `postman.com` | `success` | 3 | 3 | 97.0% | 56,077 | $0.023942 | 0.95 |
-| `supabase.com` | `success` | 5 | 2 | 90.6% | 46,446 | $0.020117 | 0.95 |
-| `vapi.ai` | `success` | 5 | 2 | 99.7% | 57,872 | $0.021756 | 0.8 |
-| **Total** | 3 success | 13 | 7 | | 160,395 | $0.065815 | |
+| `postman.com` | `success` | 5 | 3 | 98.0% | 87,832 | $0.026409 | 0.95 |
+| `supabase.com` | `success` | 4 | 2 | 97.6% | 54,204 | $0.022239 | 0.95 |
+| `vapi.ai` | `success` | 6 | 3 | 99.6% | 57,677 | $0.021041 | 0.8 |
+| **Total** | 3 success | 15 | 8 | | 199,713 | $0.069689 | |
 
 "Pages" is `pages_visited`, which counts HTML pages only. Each domain also read its `llms.txt`
-(`text_resources_read` = 1 per domain, 3 in total). "Searches" is `search_queries_run`, which includes the
-LinkedIn backfill: one targeted query on `supabase.com`. DOM compression is the per-domain
-`optimization_metrics.reduction_pct`. It includes `llms.txt`, which is stored verbatim (0%), so Supabase's
-99,506-character `llms.txt` lowers its figure. Run totals: 103,105 input, 13,427 output and 43,863
-cache-read tokens (0 cache-creation), 229.73 s wall clock. `verifier_stripped` and `unverified_claims` are
-empty for `postman.com` and `supabase.com`.
+(`text_resources_read` = 1 per domain, 3 in total). "Searches" is `search_queries_run`: 7 navigator queries,
+plus one pre-extraction `vapi founders CEO` query that ran because a LinkedIn title abbreviates Vapi's CEO
+("Jordan D."). DOM compression is the per-domain `optimization_metrics.reduction_pct`, computed over the
+fetched HTML pages only (`llms.txt` is plain text that is stored, not cleaned). Run totals: 109,717 input,
+13,795 output and 76,201 cache-read tokens (0 cache-creation), 320.41 s wall clock (domains run one at a time
+by default). `verifier_stripped` and `unverified_claims` are empty for all three domains. Every overview is
+two sentences (23, 28 and 31 words).
+
+**The high-precision model did not produce a draft for any domain.** `gemini-3.8-flash` returned HTTP 504
+("Deadline expired before operation could complete") for `postman.com` and `supabase.com`, and HTTP 503
+("experiencing high demand") for `vapi.ai`. Each domain's single, time-boxed high-precision attempt was
+followed by the standard extractor, `gemini-3.5-flash-lite`, within the same extraction budget. So every
+record above was extracted by `gemini-3.5-flash-lite`. Each record says so: its `errors_or_warnings` carries
+the fallback note, `telemetry.models.extractor` is `gemini-3.5-flash-lite`, and
+`telemetry.models.high_precision_attempted` is `gemini-3.8-flash`. No call outlived its deadline (`late_calls`
+and `abandoned_calls` are 0). For comparison, an earlier `--high-precision` run, made before the bounded
+attempt and fallback existed, lost all three records: the same model returned HTTP 503 or did not answer
+within the 150 s extraction timeout. The `vapi.ai` triage call
+also got an HTTP 503, so its candidates were ranked by the URL heuristics instead.
+
+`vapi.ai` lists both co-founders, Jordan Dearsley and Nikhil Gupta, each with a verified LinkedIn profile
+(`jordandearsley`, `nikhilro`). The LinkedIn title still abbreviates the surname, but the full name was found
+verbatim in company-affiliated search evidence, which the verifier requires.
 
 Remaining gaps in this run:
 
-- `vapi.ai` lists one leader, Nikhil Gupta. The extractor also proposed "Jordan Dearsley", but the verifier
-  stripped that entry because the full name appears in no fetched page or search result. The navigator's
-  follow-up query (`"Nikhil" "Vapi" founders CEO CTO LinkedIn`) still included the word LinkedIn, and all
-  five search backends returned nothing for it. The 0.8 confidence is a deterministic ceiling: leadership
-  is named only in third-party search results, and one unverifiable value was removed.
-- `supabase.com` and `vapi.ai` publish no phone number in the pages read. Vapi's only public e-mail address
-  (`team@vapi.ai`) came from its `/brand` page, which the navigator fetched after `conclude_research`
-  pushed back once on the missing e-mail.
+- `vapi.ai` has no public e-mail address in the pages read. Its contact channel is the `/sales` form. After
+  `conclude_research` pushed back once on the missing e-mail, the navigator read three more pages without
+  finding one. The 0.8 confidence is a deterministic ceiling: Vapi's leadership is named only in third-party
+  search results.
+- `supabase.com` and `vapi.ai` publish no phone number in the pages read (`missing_fields` lists
+  `contact_points.phones` for both).
 
 ## Tests and linting
 
@@ -278,7 +303,7 @@ The suite is fully offline: no network, no LLM API. It uses scripted fakes built
 skipped when Chromium isn't installed. The egress-proxy tests use a loopback server and an injected resolver.
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -r requirements-dev.txt   # test and lint tools; the package itself comes from `pip install -e .`
 python -m ruff check src tests
 python -m mypy src            # strict mode
 python -m pytest -v
@@ -286,4 +311,4 @@ python -m pytest -v
 
 On Windows without activating the venv, prefix the commands with `.venv\Scripts\python.exe -m`.
 
-Current result: `414 passed`, `ruff` reports no issues, and strict `mypy` reports no issues in 33 source files.
+Current result (`python -m pytest -v`): `601 passed` with none skipped (Chromium is installed here), `ruff` reports no issues, and strict `mypy` reports no issues in 33 source files.

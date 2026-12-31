@@ -183,6 +183,12 @@ class DomainTelemetry(BaseModel):
     )
     models: dict[str, str] = Field(default_factory=dict, description="Role -> model id used for this domain.")
     cost_by_stage_usd: dict[str, float] = Field(default_factory=dict)
+    late_calls: int = Field(
+        default=0, ge=0, description="Model calls that finished after their deadline; their usage is still costed."
+    )
+    abandoned_calls: int = Field(
+        default=0, ge=0, description="Model calls cancelled while still running; the provider may bill them."
+    )
 
 
 class EnrichedDomainReport(BaseModel):
@@ -236,7 +242,7 @@ class DraftSocialChannel(_StrictModel):
 
 class DraftLeader(_StrictModel):
     name: str
-    role: str = Field(description="Title as stated in the evidence, e.g. 'Co-founder & CEO'.")
+    role: str = Field(description="Title as stated in the evidence.")
     linkedin_url: str | None = Field(
         description="Personal linkedin.com/in/ URL copied verbatim from the evidence, or null if none appears."
     )
@@ -250,14 +256,9 @@ class DraftSource(_StrictModel):
 
 class LeadExtractionDraft(_StrictModel):
     company_name: str
-    company_overview: str = Field(
-        description=(
-            "Exactly two complete sentences. Sentence 1: what the company builds and for whom. "
-            "Sentence 2: its differentiator, business model, or a scale signal stated in the evidence."
-        )
-    )
-    target_audience_icp: str = Field(description="One or two sentences naming the ideal customer profile specifically.")
-    icp_segments: list[str] = Field(description="Three to six short segment labels.")
+    company_overview: str = Field(description="Two-sentence overview (see the field rules).")
+    target_audience_icp: str = Field(description="Ideal customer profile (see the field rules).")
+    icp_segments: list[str] = Field(description="Short buyer-segment labels (see the field rules).")
     emails: list[DraftEmail]
     contact_form_urls: list[str]
     phones: list[str]

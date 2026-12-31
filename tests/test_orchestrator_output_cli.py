@@ -38,10 +38,11 @@ from conftest import (
 from lead_enricher import cli
 from lead_enricher.agent.navigator import NavigatorOutcome
 from lead_enricher.agent.orchestrator import LeadEnrichmentPipeline, decide_status, empty_lead
-from lead_enricher.agent.state import FetchFailure, ResearchState
+from lead_enricher.agent.state import FetchFailure, ResearchState, SearchRecord
 from lead_enricher.agent.verifier import VerifiedLead
 from lead_enricher.config import DEFAULT_DOMAINS, Settings
 from lead_enricher.observability.console import RunReporter
+from lead_enricher.observability.cost_tracker import CostTracker
 from lead_enricher.output import (
     CSV_COLUMNS,
     _safe_cell,
@@ -219,7 +220,7 @@ async def test_one_domain_failing_never_stops_the_batch(reporter: RunReporter) -
     assert any(w.startswith("blocked by bot protection") for w in globex)
     assert any("no evidence was collected" in w for w in globex)
     assert any(w.startswith("unexpected error: RuntimeError") for w in initech)
-    assert any("extraction exceeded 1s" in w for w in hooli_report)
+    assert any("extraction failed: timeout after 1s" in w for w in hooli_report)
     assert reports[2].telemetry.pages_visited == 1  # the evidence gathered before the hang is still reported
     for failed in reports[:3]:
         assert failed.lead.company_overview == "" and failed.lead.data_confidence_score == 0.0
@@ -631,6 +632,152 @@ async def test_leaders_without_a_profile_get_one_targeted_linkedin_search(report
     assert any("linkedin_url for Maria Gomez filled from evidence" in w for w in result.telemetry.errors_or_warnings)
     assert seen == ["acme-corp.com"]  # the per-domain callback fired as the domain finished
     assert result.telemetry.pages_visited == 3 and result.telemetry.text_resources_read == 0
+
+
+class ScriptedSearchProvider:
+    """Answers each query from a table (anything else gets no hits) and records the queries it was sent."""
+
+    name = "fake"
+
+    def __init__(self, answers: dict[str, list[SearchHit]]) -> None:
+        self._answers = answers
+        self.queries: list[str] = []
+
+    async def search(self, query: str, max_results: int) -> list[SearchHit]:
+        self.queries.append(query)
+        return self._answers.get(query, [])[:max_results]
+
+
+JANE = {"name": "Jane Roe", "role": "CEO", "linkedin_url": "https://www.linkedin.com/in/jane-roe-acme/"}
+SAM = {"name": "Sam Okafor", "role": "COO", "linkedin_url": "https://www.linkedin.com/in/samokafor"}
+
+
+async def extract_and_verify_with_search(
+    reporter: RunReporter,
+    leaders: list[dict[str, Any]],
+    answers: dict[str, list[SearchHit]],
+    *,
+    abbreviated: bool = True,
+) -> tuple[VerifiedLead | None, ResearchState, CostTracker, ScriptedSearchProvider, FakeClient]:
+    """vapi.ai run, in miniature: a LinkedIn title abbreviates the surname ("Sam O.") but the slug spells it out."""
+    state = make_state()
+    add_page(state)  # names Jane Roe and Raj Patel (two on-site LinkedIn profiles), never Sam Okafor
+    if abbreviated:
+        hit = SearchHit(
+            "Sam O. - Co-founder, COO @ Acme Corp | LinkedIn",
+            "https://www.linkedin.com/in/samokafor",
+            "Sam O. Co-founder at Acme Corp. Building API testing tools.",
+            "fake",
+        )
+        state.searches.append(SearchRecord("Acme Corp founders LinkedIn", "leadership_linkedin", "fake", [hit]))
+    client = new_client()
+    drafted = [{**leader, "source_url": ACME_HOME} for leader in leaders]
+    client.messages.script("LeadExtractionDraft", json_message(draft_payload(key_leadership=drafted)))
+    provider = ScriptedSearchProvider(answers)
+    runner = LeadEnrichmentPipeline(make_settings(), client, FakeSessionFactory(), SearchClient([provider]), reporter)  # type: ignore[arg-type]
+    tracker = CostTracker(0.0)
+    verified = await runner._extract_and_verify(state, tracker)
+    return verified, state, tracker, provider, client
+
+
+PRESS_HIT = SearchHit(
+    "Acme Corp names co-founder Sam Okafor COO",
+    "https://technews.example.org/acme-coo",
+    "Acme Corp co-founder Sam Okafor will run operations.",
+    "fake",
+)
+PRE_EXTRACTION_QUERY = "acme corp founders CEO"  # brand label of acme-corp.com: the company name isn't known yet
+
+
+async def test_an_abbreviated_founder_is_confirmed_by_a_bounded_non_linkedin_search(reporter: RunReporter) -> None:
+    verified, state, tracker, provider, _ = await extract_and_verify_with_search(
+        reporter, [JANE, SAM], {'"Sam Okafor" Acme Corp': [PRESS_HIT]}
+    )
+
+    # The abbreviated LinkedIn title triggers one search before extraction; after it, one name query (Sam's
+    # first name and slug match affiliated evidence). The generic query already ran, so it is not repeated.
+    assert provider.queries == [PRE_EXTRACTION_QUERY, '"Sam Okafor" Acme Corp']
+    assert not any("linkedin" in query.lower() for query in provider.queries)
+    assert [record.purpose for record in state.searches[1:]] == ["leader_confirmation"] * 2
+    assert tracker.search_calls == 2
+    assert verified is not None
+    assert [(leader.name, leader.linkedin_url) for leader in verified.lead.key_leadership] == [
+        ("Jane Roe", "https://www.linkedin.com/in/jane-roe-acme/"),  # the on-site link, as written
+        ("Sam Okafor", "https://www.linkedin.com/in/samokafor"),  # grounded by the press hit, so the slug counts
+    ]
+    assert not any(item.startswith(("leader:", "linkedin_url:")) for item in verified.stripped)
+
+
+async def test_the_pre_extraction_search_lets_the_extractor_see_the_full_name(reporter: RunReporter) -> None:
+    verified, _, _, provider, client = await extract_and_verify_with_search(
+        reporter, [JANE, SAM], {PRE_EXTRACTION_QUERY: [PRESS_HIT]}
+    )
+
+    dossier = client.messages.calls_for("LeadExtractionDraft")[0]["messages"][0]["content"]
+    assert "Sam Okafor" in dossier  # the extractor read the full name, not only "Sam O."
+    assert provider.queries == [PRE_EXTRACTION_QUERY]  # both leaders confirmed: nothing more to search
+    assert verified is not None and [leader.name for leader in verified.lead.key_leadership] == [
+        "Jane Roe",
+        "Sam Okafor",
+    ]
+
+
+async def test_a_founder_the_confirmation_search_cannot_spell_out_is_still_stripped(reporter: RunReporter) -> None:
+    namesake = SearchHit(
+        "Sam Okafor - Head chef at Bistro Uno",
+        "https://bistro.example.com/team",
+        "Sam Okafor runs the kitchen.",
+        "fake",
+    )
+
+    verified, state, tracker, provider, _ = await extract_and_verify_with_search(
+        reporter, [JANE, SAM], {'"Sam Okafor" Acme Corp': [namesake]}
+    )
+
+    assert provider.queries == [PRE_EXTRACTION_QUERY, '"Sam Okafor" Acme Corp']  # a hit, so no unquoted retry
+    assert tracker.search_calls == len(state.searches) - 1 == 2
+    assert verified is not None
+    assert [leader.name for leader in verified.lead.key_leadership] == ["Jane Roe"]
+    assert "leader: Sam Okafor (named only in search results that never mention the company)" in verified.stripped
+    assert any(f"leader confirmation search failed for {PRE_EXTRACTION_QUERY!r}" in w for w in state.warnings)
+
+
+async def test_a_quoted_name_query_with_no_hits_is_retried_once_unquoted(reporter: RunReporter) -> None:
+    verified, _, tracker, provider, _ = await extract_and_verify_with_search(
+        reporter, [JANE, SAM], {"Sam Okafor Acme Corp": [PRESS_HIT]}
+    )
+
+    assert provider.queries == [PRE_EXTRACTION_QUERY, '"Sam Okafor" Acme Corp', "Sam Okafor Acme Corp"]
+    assert tracker.search_calls == 3
+    assert verified is not None and [leader.name for leader in verified.lead.key_leadership] == [
+        "Jane Roe",
+        "Sam Okafor",
+    ]
+
+
+async def test_fewer_than_two_confirmed_leaders_still_runs_the_generic_query(reporter: RunReporter) -> None:
+    # Every drafted leader is grounded, but there is only one: look for the rest of the founding team.
+    verified, _, _, provider, _ = await extract_and_verify_with_search(reporter, [JANE], {}, abbreviated=False)
+
+    assert provider.queries == ["Acme Corp founders CEO"]
+    assert verified is not None and [leader.name for leader in verified.lead.key_leadership] == ["Jane Roe"]
+
+
+async def test_no_confirmation_search_without_a_partial_match_once_two_leaders_are_grounded(
+    reporter: RunReporter,
+) -> None:
+    raj = {"name": "Raj Patel", "role": "CTO", "linkedin_url": "https://www.linkedin.com/in/rajpatel"}
+    invented = {"name": "Zed Quill", "role": "CFO", "linkedin_url": None}
+
+    verified, _, tracker, provider, _ = await extract_and_verify_with_search(
+        reporter, [JANE, raj, invented], {}, abbreviated=False
+    )
+
+    # Two on-site profiles with full names: no pre-extraction search; two confirmed leaders: no generic query.
+    assert provider.queries == [] and tracker.search_calls == 0
+    assert verified is not None
+    assert [leader.name for leader in verified.lead.key_leadership] == ["Jane Roe", "Raj Patel"]
+    assert "leader: Zed Quill (name does not appear in fetched or search evidence)" in verified.stripped
 
 
 def test_research_counts_as_complete_only_when_the_model_ended_it() -> None:

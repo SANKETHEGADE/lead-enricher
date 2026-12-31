@@ -147,6 +147,10 @@ _AUTH_HOST_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:app|auth|login|accounts?|dashboard|id|identity|signin|sso|console)\.", re.IGNORECASE
 )
 _HOST_LABEL_RE: Final[re.Pattern[str]] = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+# Extensions of bare page filenames ("about.html", "contact.php"); none of them is a real top-level domain.
+_PAGE_FILE_EXTENSIONS: Final[frozenset[str]] = frozenset(
+    {"html", "htm", "shtml", "xhtml", "php", "asp", "aspx", "jsp", "cfm"}
+)
 _PRIVATE_HOST_SUFFIXES: Final[tuple[str, ...]] = (
     ".local",
     ".localhost",
@@ -404,9 +408,14 @@ class DomainScope:
             raise ValueError("empty URL")
         looks_absolute = "://" in value or value.startswith("//") or explicit_scheme(value) is not None
         if not looks_absolute and not value.startswith("/"):
-            first = value.split("/", 1)[0].split("?", 1)[0]
-            # "postman.com/about" is a schemeless URL; "about" or "team/leadership" is a relative path.
-            value = f"https://{value}" if "." in first and is_public_hostname(first) else f"/{value}"
+            first = value.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+            # "postman.com/about" is a schemeless URL; "about", "team/leadership" or "about.html" is a relative path.
+            is_host = (
+                "." in first
+                and is_public_hostname(first)
+                and first.rsplit(".", 1)[1].lower() not in _PAGE_FILE_EXTENSIONS
+            )
+            value = f"https://{value}" if is_host else f"/{value}"
         return canonicalize_url(value, base=f"{self.preferred_origin}/")
 
     # -- full guard -----------------------------------------------------------------------

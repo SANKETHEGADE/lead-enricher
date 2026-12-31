@@ -58,11 +58,15 @@ _INLINE_TAGS: Final[frozenset[str]] = frozenset(
 )  # fmt: skip
 _TABLE_ROLES: Final[frozenset[str]] = frozenset({"table", "grid"})
 _CELL_ROLES: Final[frozenset[str]] = frozenset({"cell", "gridcell", "columnheader", "rowheader"})
+# "truste" (TrustArc) and "cky-" (CookieYes) only as whole tokens: "trusted-by" logo walls and "sticky-nav" bars
+# are not consent banners.
 _CONSENT_RE: Final[re.Pattern[str]] = re.compile(
-    r"cookie|consent|onetrust|ot-sdk|cookiebot|cybot|gdpr|osano|truste|cky-|cc-window|cc-banner|"
-    r"privacy-banner|usercentrics|didomi|termly",
+    r"cookie|consent|onetrust|ot-sdk|cookiebot|cybot|gdpr|osano|(?<![a-z])truste(?![a-z])|trustarc|"
+    r"(?<![a-z])cky-|cc-window|cc-banner|privacy-banner|usercentrics|didomi|termly",
     re.IGNORECASE,
 )
+_CONTENT_ROOTS: Final[frozenset[str]] = frozenset({"main", "article"})
+_SECTIONING_ROOTS: Final[frozenset[str]] = frozenset({"main", "article", "section"})
 _HIDDEN_STYLE_RE: Final[re.Pattern[str]] = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.IGNORECASE)
 _KEY_INTERNAL_PATH_RE: Final[re.Pattern[str]] = re.compile(
     r"/(?:about|company|team|leadership|people|founders|contact|contact-us|contact-sales|sales|demo|"
@@ -82,11 +86,12 @@ _ATS_HOST_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _FORM_PROVIDER_RE: Final[re.Pattern[str]] = re.compile(
-    r"hsforms\.(?:net|com)|hubspot\.com/meetings|typeform\.com|calendly\.com|tally\.so|jotform\.com|"
+    r"hsforms\.(?:net|com)|hubspot\.com/meetings|meetings\.hubspot\.com/|typeform\.com|calendly\.com|tally\.so|jotform\.com|"
     r"docs\.google\.com/forms|formstack\.com|wufoo\.com|marketo\.(?:com|net)|pardot\.com|chilipiper\.com|"
     r"cal\.com/",
     re.IGNORECASE,
 )
+_SCHEME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 _JSONLD_KEYS: Final[frozenset[str]] = frozenset(
     {
         "@type", "name", "legalName", "alternateName", "description", "url", "email", "telephone",
@@ -100,8 +105,10 @@ _JSONLD_TYPE_RE: Final[re.Pattern[str]] = re.compile(
     r"organization|corporation|business|person|contactpoint|website|softwareapplication", re.IGNORECASE
 )
 DEFAULT_SIGNAL_KEYWORDS: Final[tuple[str, ...]] = (
-    "founder", "ceo", "cto", "enterprise", "developer", "pricing", "contact", "support",
+    "founder", "ceo", "cto", "enterprise", "developer", "pricing", "contact", "support", "team", "leadership",
+    "executive", "chief", "coo", "cfo", "president", "headquarter", "customers",
 )  # fmt: skip
+_SECTION_TRUNCATED: Final[str] = "[... section truncated ...]"
 _HEADING_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^(#{1,6}) \S")
 _ZERO_WIDTH_RE: Final[re.Pattern[str]] = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
 _SPACE_RE: Final[re.Pattern[str]] = re.compile("[ \t\r\f\v\u00a0]+")
@@ -193,6 +200,8 @@ class PageHarvest:
     footer_snippets: list[str] = field(default_factory=list)
     internal_links: list[LinkRef] = field(default_factory=list)
     contact_form: str | None = None
+    # Off-site booking/contact forms (Calendly, HubSpot, Typeform ...) linked or embedded on the page.
+    form_links: list[LinkRef] = field(default_factory=list)
     # Evidence material for the verifier: every URL seen (normalised key -> original) and all visible text.
     url_index: dict[str, str] = field(default_factory=dict)
     visible_text: str = ""
@@ -303,6 +312,43 @@ def _zone_of(tag: Tag) -> Zone:
     return "body"
 
 
+def _inside(tag: Tag, names: frozenset[str]) -> bool:
+    """True when ``tag`` is nested in one of ``names`` (``role="main"`` counts as ``<main>``)."""
+    return any(parent.name in names or _role(parent) == "main" for parent in tag.parents)
+
+
+def is_form_provider_url(url: str) -> bool:
+    """True for a scheduling/form provider URL (Calendly, HubSpot forms, Typeform ...).
+
+    The provider must match at a host-label boundary, so ``local.com/`` is not ``cal.com/`` and
+    ``evil.com/calendly.com`` is not Calendly.
+    """
+    return _form_provider_match(url) is not None
+
+
+def _form_provider_match(url: str) -> re.Match[str] | None:
+    """The provider match for an http(s), protocol-relative (``//js.hsforms.net/...``) or scheme-less URL."""
+    url = url.strip()
+    if _SCHEME_RE.match(url) is None:
+        url = f"https://{url.lstrip('/')}"
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        return None
+    target = f"{host}{parts.path}"
+    return next(
+        (
+            match
+            for match in _FORM_PROVIDER_RE.finditer(target)
+            if match.start() < len(host) and (match.start() == 0 or host[match.start() - 1] == ".")
+        ),
+        None,
+    )
+
+
 def _link_context(anchor: Tag) -> str:
     """Nearest enclosing text that describes a link (e.g. the team card around a LinkedIn icon)."""
     own = " ".join(part for part in (_text_of(anchor), _attr(anchor, "aria-label"), _attr(anchor, "title")) if part)
@@ -408,7 +454,7 @@ def _detect_contact_form(soup: BeautifulSoup, html: str) -> str | None:
             return "native"
     for frame in _tags(soup, "iframe", "script"):
         source = _attr(frame, "src") or _attr(frame, "data-src")
-        match = _FORM_PROVIDER_RE.search(source)
+        match = _form_provider_match(source) if source else None
         if match:
             return f"embedded:{match.group(0).split('/')[0]}"
     if "hbspt.forms.create" in html:
@@ -452,7 +498,10 @@ def harvest_page(html: str, page_url: str, scope: DomainScope | None = None) -> 
     profiles: dict[str, SocialLink] = {}
     socials: dict[str, SocialLink] = {}
     careers: dict[str, LinkRef] = {}
+    forms: dict[str, LinkRef] = {}
     internal: dict[str, LinkRef] = {}
+    # Keys of nav/footer and key-path links: they keep their place even when the body links to hundreds of posts.
+    reserved: set[str] = set()
     url_index: dict[str, str] = {}
 
     def remember_url(url: str) -> None:
@@ -475,6 +524,13 @@ def harvest_page(html: str, page_url: str, scope: DomainScope | None = None) -> 
             profiles.setdefault(key, link)
         else:
             socials.setdefault(key, link)
+
+    def is_internal(url: str, host: str) -> bool:
+        return scope.url_in_scope(url) if scope is not None else _same_site(host, page_host)
+
+    def remember_form(url: str, text: str, zone: Zone) -> None:
+        url = url.split("#", 1)[0]
+        forms.setdefault(evidence_key(url) or url, LinkRef(url, text[:120], zone))
 
     for anchor in _tags(soup, "a"):
         href = _attr(anchor, "href")
@@ -509,8 +565,14 @@ def harvest_page(html: str, page_url: str, scope: DomainScope | None = None) -> 
         if _ATS_HOST_RE.search(host):
             careers.setdefault(absolute, LinkRef(absolute, text[:120], zone))
             continue
-        in_scope = scope.url_in_scope(absolute) if scope is not None else _same_site(host, page_host)
-        if not in_scope or len(internal) >= _MAX_LINKS:
+        if not is_internal(absolute, host):
+            if is_form_provider_url(absolute):
+                remember_form(absolute, text, zone)
+            continue
+        reserve = zone in ("nav", "footer") or bool(_KEY_INTERNAL_PATH_RE.search(parts.path))
+        if reserve and len(reserved) >= _MAX_LINKS:
+            continue
+        if not reserve and len(internal) - len(reserved) >= _MAX_LINKS:
             continue
         try:
             canonical = canonicalize_url(absolute)
@@ -523,6 +585,21 @@ def harvest_page(html: str, page_url: str, scope: DomainScope | None = None) -> 
             internal[key] = LinkRef(canonical, text[:120], zone)
         elif not existing.text and text:
             internal[key] = LinkRef(canonical, text[:120], existing.zone)
+        if reserve:
+            reserved.add(key)
+
+    for frame in _tags(soup, "iframe"):  # an embedded Calendly/HubSpot/Typeform widget is a form link too
+        source = _attr(frame, "src") or _attr(frame, "data-src")
+        if not source:
+            continue
+        try:
+            absolute = urljoin(page_url, source)
+            host = (urlsplit(absolute).hostname or "").lower()
+        except ValueError:
+            continue
+        if is_form_provider_url(absolute) and not is_internal(absolute, host):
+            remember_url(absolute)
+            remember_form(absolute, _attr(frame, "title"), _zone_of(frame))
 
     for node in _tags(soup):
         encoded = _attr(node, "data-cfemail")
@@ -565,7 +642,16 @@ def harvest_page(html: str, page_url: str, scope: DomainScope | None = None) -> 
     harvest.linkedin_profiles = list(profiles.values())
     harvest.social_links = list(socials.values())
     harvest.careers_links = list(careers.values())[:10]
-    harvest.internal_links = list(internal.values())
+    harvest.form_links = list(forms.values())[:10]
+    ordinary_room = _MAX_LINKS - len(reserved)
+    links: list[LinkRef] = []
+    for key, link in internal.items():  # document order; ordinary links fill whatever the reserved ones leave
+        if key in reserved:
+            links.append(link)
+        elif ordinary_room > 0:
+            links.append(link)
+            ordinary_room -= 1
+    harvest.internal_links = links
     harvest.url_index = url_index
     return harvest
 
@@ -582,13 +668,26 @@ def _is_hidden(tag: Tag) -> bool:
     return bool(style) and bool(_HIDDEN_STYLE_RE.search(style))
 
 
+def _is_modal(tag: Tag) -> bool:
+    return _role(tag) in ("dialog", "alertdialog") or _attr(tag, "aria-modal").lower() == "true"
+
+
 def _is_consent_ui(tag: Tag) -> bool:
     if tag.name in ("html", "body", "main", "article"):
         return False
-    if _role(tag) in ("dialog", "alertdialog") or _attr(tag, "aria-modal").lower() == "true":
+    if _is_modal(tag):
         return True
     marker = f"{_attr(tag, 'id')} {_attr(tag, 'class')}"
-    return bool(marker.strip()) and bool(_CONSENT_RE.search(marker)) and len(tag.get_text()) < 2500
+    if not marker.strip() or not _CONSENT_RE.search(marker) or len(tag.get_text()) >= 2500:
+        return False
+    # Inside <main>/<article> a cookie/consent class is usually content (a cookie-policy table, a privacy
+    # article), so there it only counts when its container is a modal.
+    for parent in tag.parents:
+        if parent.name in _CONTENT_ROOTS or _role(parent) == "main":
+            return False
+        if _is_modal(parent):
+            return True
+    return True
 
 
 def _form_placeholder(soup: BeautifulSoup, form: Tag) -> Tag:
@@ -631,8 +730,13 @@ def strip_noise(soup: BeautifulSoup) -> None:
         role = _role(node)
         if role in ("navigation", "contentinfo", "search"):
             node.decompose()
-        elif (node.name == "header" or role == "banner") and node.find("h1") is None:
-            # A header that holds the hero <h1> is content; a header without one is site chrome.
+        elif (
+            (node.name == "header" or role == "banner")
+            and node.find("h1") is None
+            and not _inside(node, _SECTIONING_ROOTS)
+        ):
+            # A header that holds the hero <h1> is content; a top-level header without one is site chrome.
+            # Article/section headers (title, byline, author role) are content too.
             node.decompose()
 
 
@@ -700,6 +804,10 @@ class _MarkdownRenderer:
         internal = self._scope.url_in_scope(absolute) if self._scope else _same_site(host, self._page_host)
         if internal and text and _KEY_INTERNAL_PATH_RE.search(parts.path):
             return f"[{text}]({absolute})"
+        if not internal and is_form_provider_url(absolute):
+            # An off-site booking/contact form (Calendly, HubSpot, Typeform ...) is a contact point: keep its URL.
+            label = text or _attr(anchor, "aria-label") or _attr(anchor, "title") or "form"
+            return f"[{label}]({absolute.split('#', 1)[0]})"
         return text
 
     # -- block ----------------------------------------------------------------------------
@@ -983,13 +1091,19 @@ def fit_to_token_budget(
     The head of the page (hero + first sections, ``head_fraction`` of the budget) is always kept. The rest of
     the budget goes to the remaining sections ranked by how many signal keywords they contain, so a
     leadership or pricing block near the bottom survives while mid-page marketing filler is dropped. Kept
-    sections stay in document order with an explicit omission marker between gaps.
+    sections stay in document order with an explicit omission marker between gaps. When the first section
+    alone overflows its share, it grows into whatever budget the ranked sections leave unspent (single-section
+    and sparse pages would otherwise use only ``head_fraction`` of the budget).
     """
     sections = _split_sections(markdown)
     if estimator.count(markdown) <= budget_tokens or not sections:
         return BudgetResult(markdown, False, len(sections), len(sections))
 
-    pattern = re.compile("|".join(re.escape(keyword) for keyword in keywords), re.IGNORECASE)
+    # Acronyms match whole words (or their plural) only, so "coo" does not fire on "cookie" nor "cto" on "director".
+    pattern = re.compile(
+        "|".join(rf"\b{re.escape(keyword)}s?\b" if len(keyword) <= 3 else re.escape(keyword) for keyword in keywords),
+        re.IGNORECASE,
+    )
     costs = [estimator.count(section) + 2 for section in sections]
     chosen: dict[int, str] = {}
     used = 0
@@ -1000,9 +1114,10 @@ def fit_to_token_budget(
         chosen[index] = sections[index]
         used += costs[index]
         index += 1
+    head_cut: str | None = None  # set when even the first section overflows the head budget
     if not chosen:
-        head = _truncate_to_tokens(sections[0], head_budget, estimator)
-        chosen[0] = f"{head}\n\n[... section truncated ...]"
+        head_cut = _truncate_to_tokens(sections[0], head_budget, estimator)
+        chosen[0] = f"{head_cut}\n\n{_SECTION_TRUNCATED}"
         used += estimator.count(chosen[0]) + 2
 
     def score(position: int) -> tuple[int, int]:
@@ -1020,10 +1135,22 @@ def fit_to_token_budget(
         elif score(position)[0] > 0 and available >= 120:
             partial = _truncate_to_tokens(sections[position], available - 12, estimator)
             if partial:
-                chosen[position] = f"{partial}\n\n[... section truncated ...]"
+                chosen[position] = f"{partial}\n\n{_SECTION_TRUNCATED}"
                 used += estimator.count(chosen[position]) + 2
             break
 
+    text = _join_chosen_sections(chosen, len(sections))
+    spare = budget_tokens - estimator.count(text)
+    if head_cut is not None and spare > 0:
+        head = _truncate_to_tokens(sections[0], estimator.count(head_cut) + spare, estimator)
+        if len(head) > len(head_cut):
+            chosen[0] = f"{head}\n\n{_SECTION_TRUNCATED}"
+            text = _join_chosen_sections(chosen, len(sections))
+    return BudgetResult(text, True, len(chosen), len(sections))
+
+
+def _join_chosen_sections(chosen: dict[int, str], total: int) -> str:
+    """Kept sections in document order, with an omission marker for every gap."""
     parts: list[str] = []
     previous = -1
     for position in sorted(chosen):
@@ -1032,10 +1159,10 @@ def fit_to_token_budget(
             parts.append(f"[... {gap} lower-signal section(s) omitted ...]")
         parts.append(chosen[position])
         previous = position
-    trailing = len(sections) - 1 - previous
+    trailing = total - 1 - previous
     if trailing > 0:
         parts.append(f"[... {trailing} lower-signal section(s) omitted ...]")
-    return BudgetResult("\n\n".join(parts), True, len(chosen), len(sections))
+    return "\n\n".join(parts)
 
 
 # --------------------------------------------------------------------------------------

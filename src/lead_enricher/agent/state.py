@@ -95,6 +95,8 @@ class ResearchState:
     deadline: float | None = None
     clock: Callable[[], float] = time.monotonic
     conclude_pushbacks: int = 0
+    # The model whose draft became the record (differs from the configured one after a fallback).
+    extraction_model: str = ""
 
     # -- derived views ----------------------------------------------------------------------
     @property
@@ -146,7 +148,11 @@ class ResearchState:
         return [page.url for page in self.pages]
 
     def optimization_metrics(self) -> TokenOptimizationMetrics:
-        """Aggregate the per-page compression numbers for the report."""
+        """Aggregate the per-page compression numbers for the report, over HTML pages only.
+
+        ``llms.txt`` is stored verbatim (0% compression) and counted separately as a text resource, so
+        including it would only dilute the figure that measures the DOM cleaner.
+        """
         pages = [
             PageOptimization(
                 url=page.url,
@@ -156,7 +162,7 @@ class ResearchState:
                 clean_tokens_est=page.metrics.clean_tokens_est,
                 reduction_pct=page.metrics.reduction_pct,
             )
-            for page in self.pages
+            for page in self.html_pages
         ]
         raw_bytes = sum(page.raw_html_bytes for page in pages)
         clean_chars = sum(page.clean_markdown_chars for page in pages)

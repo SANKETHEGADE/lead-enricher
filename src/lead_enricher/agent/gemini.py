@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
@@ -68,7 +70,8 @@ class NormalizedUsage:
 def usage_from_gemini(meta: genai_types.GenerateContentResponseUsageMetadata | None) -> NormalizedUsage | None:
     if meta is None:
         return None
-    prompt_total = int(meta.prompt_token_count or 0)
+    # Tool-use prompt tokens (function responses fed back to the model) are billed as input too.
+    prompt_total = int(meta.prompt_token_count or 0) + int(meta.tool_use_prompt_token_count or 0)
     cached = min(prompt_total, int(meta.cached_content_token_count or 0))
     candidates = int(meta.candidates_token_count or 0)
     thoughts = int(meta.thoughts_token_count or 0)
@@ -79,7 +82,9 @@ def usage_from_gemini(meta: genai_types.GenerateContentResponseUsageMetadata | N
     )
 
 
-def to_gemini_thinking_level(effort: EffortLevel) -> genai_types.ThinkingLevel:
+def to_gemini_thinking_level(effort: EffortLevel, *, minimal: bool = False) -> genai_types.ThinkingLevel:
+    if minimal:
+        return genai_types.ThinkingLevel.MINIMAL
     return {
         "low": genai_types.ThinkingLevel.LOW,
         "medium": genai_types.ThinkingLevel.MEDIUM,
@@ -137,6 +142,13 @@ class GeminiClient:
             self._sdk_client.close()
 
 
+async def transient_backoff(attempt: int, remaining_s: float) -> None:
+    """A short jittered pause (about 0.5 s x attempt) before retrying a transient API error, within the budget."""
+    delay = min(0.5 * attempt * random.uniform(0.8, 1.2), max(0.0, remaining_s - _MIN_STEP_SECONDS))
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+
 def gemini_tools_from(tools: Sequence[ToolParam]) -> list[genai_types.Tool]:
     declarations = [
         genai_types.FunctionDeclaration(
@@ -170,6 +182,18 @@ def _first_candidate(
     return first.content, first.finish_reason
 
 
+def bounded_http_options(within_s: float) -> genai_types.HttpOptions:
+    """Per-call HTTP options for a call with its own time budget: one attempt, timed out at that budget.
+
+    The client-level options retry up to three times at ``api_request_timeout_s`` each, which can hide minutes
+    of waiting inside one call. A bounded call is retried (if at all) by its caller, where the cost tracker and
+    the time budget can see each attempt.
+    """
+    return genai_types.HttpOptions(
+        timeout=max(1_000, int(within_s * 1000)), retry_options=genai_types.HttpRetryOptions(attempts=1)
+    )
+
+
 async def gemini_structured_call[T: BaseModel](
     client: GeminiClient,
     *,
@@ -181,14 +205,23 @@ async def gemini_structured_call[T: BaseModel](
     effort: EffortLevel,
     stage: str,
     tracker: CostTracker,
+    within_s: float | None = None,
+    minimal_thinking: bool = False,
 ) -> StructuredResult[T]:
-    """One Gemini JSON-schema-constrained call returning a validated Pydantic instance or failure."""
+    """One Gemini JSON-schema-constrained call returning a validated Pydantic instance or failure.
+
+    With ``within_s`` the call gets a single SDK attempt bounded to that many seconds, and a call still
+    running then is abandoned (its usage is recorded if it finishes later) and reported as a retryable timeout.
+    """
     config = genai_types.GenerateContentConfig(
         system_instruction=system_prompt,
         max_output_tokens=max_tokens,
         response_mime_type="application/json",
         response_json_schema=schema.model_json_schema(),
-        thinking_config=genai_types.ThinkingConfig(thinking_level=to_gemini_thinking_level(effort)),
+        thinking_config=genai_types.ThinkingConfig(
+            thinking_level=to_gemini_thinking_level(effort, minimal=minimal_thinking)
+        ),
+        http_options=bounded_http_options(within_s) if within_s is not None else None,
     )
     try:
         response = await tracker.guarded(
@@ -196,7 +229,10 @@ async def gemini_structured_call[T: BaseModel](
             stage=stage,
             model=model,
             usage_of=lambda reply: usage_from_gemini(reply.usage_metadata),
+            within_s=within_s,
         )
+    except TimeoutError:
+        return StructuredResult(None, f"timeout after {int(within_s or 0)}s", retryable=True)
     except genai_errors.APIError as exc:
         if is_fatal_gemini_error(exc):
             raise FatalAPIError(describe_gemini_error(exc)) from exc
@@ -292,12 +328,14 @@ async def run_gemini_navigator(
             state.warn(f"navigator API error: {detail}")
             if consecutive_errors >= settings.max_consecutive_errors:
                 return NavigatorOutcome("errors", state.steps_taken, "API errors")
+            await transient_backoff(consecutive_errors, deadline - clock())
             continue
         except _TRANSPORT_ERRORS as exc:
             consecutive_errors += 1
             state.warn(f"navigator API error: {type(exc).__name__}: {str(exc)[:180]}")
             if consecutive_errors >= settings.max_consecutive_errors:
                 return NavigatorOutcome("errors", state.steps_taken, "API errors")
+            await transient_backoff(consecutive_errors, deadline - clock())
             continue
 
         tracker.record("navigator", model, usage_from_gemini(response.usage_metadata))

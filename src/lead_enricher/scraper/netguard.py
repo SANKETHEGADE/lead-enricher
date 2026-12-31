@@ -38,18 +38,30 @@ _MAX_HEAD_BYTES: Final[int] = 64 * 1024
 _HOP_BY_HOP: Final[frozenset[str]] = frozenset(
     {"proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "trailer", "upgrade"}
 )
+# NAT64 prefixes: a gateway translates these to the IPv4 address in the low 32 bits.
+_NAT64_WELL_KNOWN: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("64:ff9b::/96")  # RFC 6052
+_NAT64_LOCAL_USE: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("64:ff9b:1::/48")  # RFC 8215
 
 
 def is_public_ip(address: str) -> bool:
-    """True only for globally routable unicast addresses (IPv4-mapped IPv6 is unwrapped first)."""
+    """True only for globally routable unicast addresses.
+
+    IPv4-mapped, 6to4 and well-known-prefix NAT64 addresses are judged by the IPv4 address they reach
+    (``64:ff9b::7f00:1`` is loopback); local-use NAT64 translates to operator-defined targets and is refused.
+    """
     try:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address):
-        mapped = ip.ipv4_mapped or ip.sixtofour
-        if mapped is not None:
-            ip = mapped
+        if ip in _NAT64_LOCAL_USE:
+            return False
+        if ip in _NAT64_WELL_KNOWN:
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFF_FFFF)
+        else:
+            mapped = ip.ipv4_mapped or ip.sixtofour
+            if mapped is not None:
+                ip = mapped
     return ip.is_global and not ip.is_multicast
 
 

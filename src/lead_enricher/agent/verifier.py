@@ -24,6 +24,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import Final
 
 from lead_enricher.agent.state import ResearchState
@@ -39,6 +40,7 @@ from lead_enricher.schemas import (
     SourceCitation,
     SourceType,
 )
+from lead_enricher.scraper.cleaner import is_form_provider_url
 from lead_enricher.scraper.extractors import (
     classify_social,
     evidence_key,
@@ -46,9 +48,10 @@ from lead_enricher.scraper.extractors import (
     extract_phones,
     extract_urls,
     fold_text,
+    is_social_host,
     phone_digits,
 )
-from lead_enricher.scraper.urls import brand_label, canonicalize_url
+from lead_enricher.scraper.urls import DomainScope, brand_label, canonicalize_url
 from lead_enricher.text import count_sentences, count_words, extract_quantities, split_sentences
 
 # (overview, sentence_count, word_count) -> repaired overview, or None when the repair call failed.
@@ -56,6 +59,7 @@ RepairFn = Callable[[str, int, int], Awaitable[str | None]]
 
 _MAX_LEADERS: Final[int] = 8
 _NAME_PART_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
+_NAME_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z'-]*")
 _NAME_NOISE: Final[frozenset[str]] = frozenset(
     {"dr", "mr", "mrs", "ms", "prof", "sir", "jr", "sr", "ii", "iii", "iv", "phd", "md", "mba"}
 )
@@ -115,6 +119,18 @@ _KNOWN_FIELD_PREFIXES: Final[tuple[str, ...]] = (
     "linkedin",
     "leadership",
 )
+# Free-form names the model uses for fields the structural checks already decide ("ICP", "founder LinkedIn").
+_STRUCTURAL_FIELD_RE: Final[re.Pattern[str]] = re.compile(
+    r"e-?mail|linkedin|\bicp\b|ideal customer|customer profile|target (?:audience|market|customer)|overview|"
+    r"company description|\bsegments?\b|contact (?:form|page)|social|leader|\bfounders?\b|\bexecutives?\b"
+)
+_PHONE_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:tele)?phones?\b")
+# A draft source cited for these entity fields only must still back one of the verified entities.
+_LEADERSHIP_USE_RE: Final[re.Pattern[str]] = re.compile(
+    r"leader|founder|executive|\bceo\b|\bcto\b|linkedin.?(?:url|profile)"
+)
+_EMAIL_USE_RE: Final[re.Pattern[str]] = re.compile(r"e-?mail")
+_YEAR_RE: Final[re.Pattern[str]] = re.compile(r"(?:19|20)\d\d")
 
 
 # --------------------------------------------------------------------------------------
@@ -148,9 +164,11 @@ class EvidenceIndex:
     link_contexts: dict[str, list[tuple[SourceType, str]]] = field(default_factory=dict)
     # LinkedIn profile key -> folded anchor text / aria-label of on-site links ("jane roe on linkedin").
     link_anchors: dict[str, list[str]] = field(default_factory=dict)
-    # E-mail address / URL evidence key -> folded text of each search hit it appears in (affiliation checks).
-    search_email_hits: dict[str, list[str]] = field(default_factory=dict)
-    search_url_hits: dict[str, list[str]] = field(default_factory=dict)
+    # E-mail address / URL evidence key / phone digits -> (hit url, folded hit text) of each search hit the
+    # value appears in: affiliation checks, and the hit a search-only contact is then attributed to.
+    search_email_hits: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    search_url_hits: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    search_phone_hits: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     # Every figure in the evidence (see text.extract_quantities), for checking numbers in generated prose.
     quantities: set[float] = field(default_factory=set)
 
@@ -197,22 +215,24 @@ class EvidenceIndex:
                 blob = f"{hit.title} {hit.url} {hit.snippet}"
                 folded = fold_text(blob)
                 hit_key = evidence_key(hit.url)
+                sighting = (hit.url, folded)
                 if hit_key:
                     index.hit_urls.setdefault(hit_key, (hit.url, hit.title))
                     index.search_urls.setdefault(hit_key, (hit.url, hit.url))
-                    _append_once(index.search_url_hits, hit_key, folded)
+                    _append_once(index.search_url_hits, hit_key, sighting)
                 for url in extract_urls(blob):
                     key = evidence_key(url)
                     if key:
                         index.search_urls.setdefault(key, (url, hit.url))
-                        _append_once(index.search_url_hits, key, folded)
+                        _append_once(index.search_url_hits, key, sighting)
                         if classify_social(url) == "linkedin_profile":
                             index.link_contexts.setdefault(key, []).append(("external_search", folded))
                 for address in extract_emails(blob):
                     index.search_emails.setdefault(address, hit.url)
-                    _append_once(index.search_email_hits, address, folded)
+                    _append_once(index.search_email_hits, address, sighting)
                 for number in extract_phones(blob):
                     index._add_phone(index.search_phones, number, hit.url)
+                    _append_once(index.search_phone_hits, phone_digits(number), sighting)
                 index.search_texts.append((hit.url, folded))
         for _, text in [*index.on_site_texts, *index.search_texts]:
             index.quantities.update(value for _, value in extract_quantities(text))
@@ -296,22 +316,31 @@ class EvidenceIndex:
                 return variant
         return None
 
-    def email_affiliated(self, address: str, terms: tuple[str, ...]) -> bool:
-        """True when a search hit carrying ``address`` also mentions the company (always true without terms)."""
-        hits = self.search_email_hits.get(address.strip().lower(), [])
-        return not terms or any(_mentions_any(text, terms) for text in hits)
+    def email_hit(self, address: str, terms: tuple[str, ...]) -> str | None:
+        """URL of the first search hit carrying ``address`` that also mentions the company (see _affiliated_hit)."""
+        return _affiliated_hit(self.search_email_hits.get(address.strip().lower(), []), terms)
+
+    def phone_hit(self, number: str, terms: tuple[str, ...]) -> str | None:
+        """URL of the first search hit carrying ``number`` that also mentions the company (see _affiliated_hit)."""
+        return _affiliated_hit(self.search_phone_hits.get(phone_digits(number), []), terms)
 
     def url_affiliated(self, url: str, terms: tuple[str, ...]) -> bool:
         """True when a search hit carrying ``url`` also mentions the company (always true without terms)."""
         key = evidence_key(url)
         hits = self.search_url_hits.get(key, []) if key else []
-        return not terms or any(_mentions_any(text, terms) for text in hits)
+        return not terms or any(_mentions_any(text, terms) for _, text in hits)
 
     def _phrase_pattern(self, phrase: str) -> re.Pattern[str] | None:
         folded = fold_text(phrase)
         if len(folded) < 3:
             return None
-        return re.compile(rf"(?<![a-z0-9]){re.escape(folded)}(?![a-z0-9])")
+        words = folded.split(" ")
+        if len(words) == 2 and all(_NAME_WORD_RE.fullmatch(word) for word in words):
+            # A two-word name also matches with a middle initial in the evidence: "Jane Q. Roe" grounds "Jane Roe".
+            body = rf"{re.escape(words[0])}(?: [a-z]\.?)? {re.escape(words[1])}"
+        else:
+            body = re.escape(folded)
+        return re.compile(rf"(?<![a-z0-9]){body}(?![a-z0-9])")
 
     def find_text(self, phrase: str, *, search_terms: tuple[str, ...] = ()) -> Found | None:
         """Locate a name/phrase as a whole-word match in the folded evidence text (on-site first).
@@ -343,15 +372,18 @@ class EvidenceIndex:
     def linkedin_belongs_to(self, linkedin_url: str, name: str, *, search_terms: tuple[str, ...] = ()) -> bool:
         """Decide whether a LinkedIn profile URL in the evidence is this person's.
 
-        Accepted when (a) the slug carries the surname, and the slug text before it fits the first name
-        (``jane-roe``, ``janeroe``, ``jroe``, ``jon-roe`` for Jonathan, ``jane-a-roe``; not ``mariano-gomez``
-        for Maria Gomez, ``antonio-wilson`` for Ant Wilson or ``patrickcollison`` for John Collison), or the
-        slug starts with the surname and carries nothing after it but the first name or an id (``roe-jane``,
-        ``roe-8b1a2c``; not ``roe-mary``); (b) the first name is a slug token, or a one-token slug starts with
-        a first name of 4+ letters (``nikhilro``), and the surname appears in the link's own context; or (c)
-        the slug is not name-like for this person but an on-site link to it is labelled with the full name.
-        Sightings that come only from search must also mention the company (``search_terms``). Surrounding
-        text alone never suffices: a merged search title naming several people is not ownership.
+        Accepted when (a) the slug carries the surname, ending at a token boundary or an id (not
+        ``paullangley`` for Paul Lang), and the slug text before it fits the first name (``jane-roe``,
+        ``janeroe``, ``jroe``, ``jon-roe`` for Jonathan, ``jane-a-roe``; not ``mariano-gomez`` for Maria Gomez,
+        ``antonio-wilson`` for Ant Wilson or ``patrickcollison`` for John Collison), or the slug starts with the
+        surname and carries nothing after it but the first name (``roe-jane``; not ``roe-mary``) or an id, and
+        then the link's own context names the first name (``roe-8b1a2c`` next to "Jane Roe"); (b) the first
+        name is a slug token, or a one-token slug starts with a first name of 4+ letters (``nikhilro``), no
+        other slug word contradicts the surname (not ``jordan-miller`` for Jordan Dearsley), and the surname
+        appears in the link's own context; or (c) the slug is not name-like for this person but an on-site
+        link to it is labelled with the full name. Sightings that come only from search must also mention the
+        company (``search_terms``) unless the URL itself is linked on the site. Surrounding text alone never
+        suffices: a merged search title naming several people is not ownership.
         """
         key = evidence_key(linkedin_url)
         if key is None:
@@ -360,35 +392,48 @@ class EvidenceIndex:
         if not parts:
             return False
         contexts = self.link_contexts.get(key, [])
-        on_site = [text for source, text in contexts if source == "on_site"]
-        affiliated = bool(on_site) or not search_terms or any(_mentions_any(text, search_terms) for _, text in contexts)
+        # Linked from the site itself (a team card, or a bare URL in llms.txt): affiliated with the company.
+        on_site = key in self.on_site_urls or any(source == "on_site" for source, _ in contexts)
+        affiliated = on_site or not search_terms or any(_mentions_any(text, search_terms) for _, text in contexts)
         if not affiliated:
             return False
         first, last = parts[0], parts[-1]
         slug = fold_text(key.rsplit("/", 1)[-1])
         slug_tokens = [token for token in _NAME_PART_RE.findall(slug) if not token.isdigit()]
         compact = "".join(slug_tokens)
-        position = -1
-        if last in slug_tokens or (len(last) >= 4 and last in compact):
-            position = compact.find(last)
+        position = compact.find(last) if last in slug_tokens or len(last) >= 4 else -1
+        if position >= 0 and not _ends_name(slug_tokens, position + len(last)):
+            position = -1  # the surname runs on into a longer word: "paullangley" is not Paul Lang's
         if position >= 0 and (len(parts) > 1 or len(last) >= 4):
             if position:
                 if _fits_first_name(compact[:position], _tokens_before(slug_tokens, position), first):
                     return True
             else:
-                # Surname first: only the first name or an id may follow ("roe-jane", not "roe-mary").
+                # Surname first: only the first name or an id may follow ("roe-jane", not "roe-mary"), and a
+                # bare surname or surname + id ("roe-8b1a2c") needs the first name in the link's own context.
                 after = [token for token in _tokens_after(slug_tokens, len(last)) if token.isalpha()]
-                if not after or _fits_first_name("".join(after), after, first):
+                if after and _fits_first_name("".join(after), after, first):
                     return True
-        if len(parts) > 1 and any(compact.startswith(form) for form in (first + last, first[0] + last, last + first)):
+                if not after and any(_names_first_name(text, first) for _, text in contexts):
+                    return True
+        glued = (first + last, first[0] + last, last + first)
+        if len(parts) > 1 and any(compact.startswith(form) and _ends_name(slug_tokens, len(form)) for form in glued):
             return True  # short surnames glued to the first name or initial: "janeroe", "jroe", "roejane"
         # A multi-token slug must carry the first name as its own token ("nikhil-k", never "mariano-gomez").
         first_in_slug = first in slug_tokens or (
             len(slug_tokens) == 1 and len(first) >= 4 and compact.startswith(first)
         )
         if len(parts) > 1 and first_in_slug:
+            # Every other slug word must fit the name or the company: "jordan-miller" is not Jordan Dearsley's
+            # even when "Dearsley" appears in the link context.
+            others = [token for token in slug_tokens if token != first] if len(slug_tokens) > 1 else []
+            allowed = {*parts, *_NAME_NOISE, *_company_words(search_terms)}
+            contradicted = any(
+                token.isalpha() and len(token) >= 3 and token not in allowed and not last.startswith(token)
+                for token in others
+            )
             surname = re.compile(rf"(?<![a-z0-9]){re.escape(last)}(?![a-z0-9])")
-            if any(surname.search(text) for _, text in contexts):
+            if not contradicted and any(surname.search(text) for _, text in contexts):
                 return True
         full_name = " ".join(parts)
         return any(full_name in anchor for anchor in self.link_anchors.get(key, []))
@@ -402,18 +447,24 @@ class EvidenceIndex:
         """Figures in ``text`` (generated prose) that occur nowhere in the evidence."""
         missing: list[str] = []
         for surface, value in extract_quantities(text):
-            if value < _SMALL_QUANTITY or self._quantity_known(value):
+            year = _YEAR_RE.fullmatch(surface) is not None and _is_year(value)
+            if value < _SMALL_QUANTITY or self._quantity_known(value, year=year):
                 continue
             if surface not in missing:
                 missing.append(surface)
         return missing
 
-    def _quantity_known(self, value: float) -> bool:
+    def _quantity_known(self, value: float, *, year: bool = False) -> bool:
         if any(abs(known - value) <= 1e-9 * max(1.0, value) for known in self.quantities):
             return True
-        # A rounded-down claim ("over 30,000 teams") of a precise figure in the evidence (30,512).
+        if year:
+            return False  # a year is exact: a claimed "2000" is not "verified" by a 2010 in the evidence
+        # A rounded-down claim ("over 30,000 teams") of a precise figure in the evidence (30,512); a year in the
+        # evidence ("(c) 2024") never stands in for a rounded count ("over 2,000 teams").
         significant = f"{value:.15g}".rstrip("0").replace(".", "").lstrip("0")
-        return len(significant) <= 2 and any(value <= known <= value * 1.15 for known in self.quantities)
+        return len(significant) <= 2 and any(
+            value <= known <= value * 1.15 and not _is_year(known) for known in self.quantities
+        )
 
 
 def _name_parts(name: str) -> list[str]:
@@ -445,6 +496,26 @@ def _tokens_after(tokens: list[str], position: int) -> list[str]:
     return after
 
 
+def _ends_name(tokens: list[str], end: int) -> bool:
+    """Whether a name spelled up to ``end`` in the joined slug tokens stops at a token boundary or runs into an
+    id (``lang-2b9``, ``lang2b9``) rather than into more letters (``langley``)."""
+    return end in accumulate(len(token) for token in tokens) or "".join(tokens)[end : end + 1].isdigit()
+
+
+def _names_first_name(text: str, first: str) -> bool:
+    """Whether ``text`` carries the first name, or a 3+ letter shortening of it ("jon" for Jonathan), as a word."""
+    return any(word == first or (len(word) >= 3 and first.startswith(word)) for word in _NAME_PART_RE.findall(text))
+
+
+def _company_words(terms: tuple[str, ...]) -> set[str]:
+    """The words of the company terms, and each term with its spaces dropped ("acme corp" -> acme, corp, acmecorp)."""
+    return {word for term in terms for word in (*term.split(), term.replace(" ", ""))}
+
+
+def _is_year(value: float) -> bool:
+    return value.is_integer() and 1990 <= value <= 2035
+
+
 def _fits_first_name(fragment: str, tokens: list[str], first: str) -> bool:
     """Whether the slug text beside the surname is consistent with this first name.
 
@@ -469,10 +540,22 @@ def _international_digits(number: str) -> str | None:
     return None
 
 
-def _append_once(target: dict[str, list[str]], key: str, text: str) -> None:
-    texts = target.setdefault(key, [])
-    if text not in texts:
-        texts.append(text)
+def _append_once(target: dict[str, list[tuple[str, str]]], key: str, sighting: tuple[str, str]) -> None:
+    sightings = target.setdefault(key, [])
+    if sighting not in sightings:
+        sightings.append(sighting)
+
+
+def _affiliated_hit(hits: list[tuple[str, str]], terms: tuple[str, ...]) -> str | None:
+    """URL of the first ``(url, folded text)`` search hit that also mentions the company - the hit a search-only
+    contact is attributed to - or the first hit when there are no terms; ``None`` when no hit qualifies."""
+    return next((url for url, text in hits if not terms or _mentions_any(text, terms)), None)
+
+
+def _is_form_provider(url: str) -> bool:
+    """A hosted form or booking page (HubSpot, Typeform, Calendly ...): the provider must be the host or its
+    parent domain (``share.hsforms.com``, not ``nothsforms.com``), and a social link never qualifies."""
+    return is_form_provider_url(url) and classify_social(url) is None
 
 
 def _over_limit_warning(overview: str, max_words: int, stage: str) -> str | None:
@@ -483,8 +566,20 @@ def _over_limit_warning(overview: str, max_words: int, stage: str) -> str | None
 
 
 def _mentions_any(text: str, terms: tuple[str, ...]) -> bool:
+    """Whether folded ``text`` names the company. A short term (5 letters or fewer, such as "vapi" or "ant")
+    must stand as a whole word, so it never matches inside "rapid" or "important"; a longer one may also
+    match glued ("getpostman", "supabase.com") or with its spaces dropped."""
     compact = re.sub(r"[^a-z0-9]", "", text)
-    return any(term and (term in text or term.replace(" ", "") in compact) for term in terms)
+    for term in terms:
+        squashed = term.replace(" ", "")
+        if not squashed:
+            continue
+        if len(squashed) <= 5:
+            if any(re.search(rf"(?<![a-z0-9]){re.escape(form)}(?![a-z0-9])", text) for form in {term, squashed}):
+                return True
+        elif term in text or squashed in compact:
+            return True
+    return False
 
 
 def company_terms(company_name: str, domain: str) -> tuple[str, ...]:
@@ -637,8 +732,13 @@ def compute_missing_fields(lead: LeadExtractionResult, proposed: list[str], *, o
         lowered = label.lower()
         if not label or label in missing:
             continue
-        if lowered.startswith(_KNOWN_FIELD_PREFIXES) or any(prefix in lowered for prefix in ("email", "linkedin")):
-            continue  # structural fields are decided by the checks above, not by the model's claim
+        if _PHONE_FIELD_RE.search(lowered):
+            # Phones are optional, so they are only reported when the model missed them and none was verified.
+            if not lead.contact_points.phones and "contact_points.phones" not in missing:
+                missing.append("contact_points.phones")
+            continue
+        if lowered.startswith(_KNOWN_FIELD_PREFIXES) or _STRUCTURAL_FIELD_RE.search(lowered):
+            continue  # structural fields (and their synonyms) are decided by the checks above, not by the model
         missing.append(label)
     return missing
 
@@ -668,8 +768,8 @@ class Verifier:
             self._reporter.verifier(state.domain, f"stripped {entry}")
 
         emails = self._verify_emails(draft, index, strip, terms)
-        phones = self._verify_phones(draft, index, strip)
-        forms = self._verify_forms(draft, index, strip)
+        phones = self._verify_phones(draft, index, strip, terms)
+        forms = self._verify_forms(draft, index, strip, state.scope)
         socials = self._verify_socials(draft, index, strip, terms)
         leaders, search_only = self._verify_leaders(draft, index, strip, terms)
         for message in self._backfill_linkedin(leaders, index, terms):
@@ -737,9 +837,13 @@ class Verifier:
             if found is None:
                 strip("email", entry.email, "not found verbatim in fetched or search evidence")
                 continue
-            if found.source_type == "external_search" and not index.email_affiliated(address, terms):
-                strip("email", entry.email, "seen only in search results that never mention the company")
-                continue
+            if found.source_type == "external_search":
+                # Attribute it to a hit that names the company, not merely the first hit carrying it.
+                hit_url = index.email_hit(address, terms)
+                if hit_url is None:
+                    strip("email", entry.email, "seen only in search results that never mention the company")
+                    continue
+                found = Found(found.source_type, hit_url, found.original)
             verified.setdefault(
                 address,
                 EmailEntry(
@@ -752,13 +856,19 @@ class Verifier:
 
     @staticmethod
     def _verify_phones(
-        draft: LeadExtractionDraft, index: EvidenceIndex, strip: Callable[[str, str, str], None]
+        draft: LeadExtractionDraft,
+        index: EvidenceIndex,
+        strip: Callable[[str, str, str], None],
+        terms: tuple[str, ...] = (),
     ) -> list[str]:
         verified: dict[str, str] = {}
         for phone in draft.phones:
             found = index.find_phone(phone)
             if found is None:
                 strip("phone", phone, "not found in fetched or search evidence")
+                continue
+            if found.source_type == "external_search" and index.phone_hit(found.original, terms) is None:
+                strip("phone", phone, "seen only in search results that never mention the company")
                 continue
             # Publish the evidence's own spelling, so a country code the model added never reaches the record.
             digits = phone_digits(found.original)
@@ -773,13 +883,20 @@ class Verifier:
 
     @staticmethod
     def _verify_forms(
-        draft: LeadExtractionDraft, index: EvidenceIndex, strip: Callable[[str, str, str], None]
+        draft: LeadExtractionDraft,
+        index: EvidenceIndex,
+        strip: Callable[[str, str, str], None],
+        scope: DomainScope,
     ) -> list[str]:
         verified: dict[str, str] = {}
         for url in draft.contact_form_urls:
             found = index.find_url(url)
             if found is None or found.source_type != "on_site":
                 strip("contact_form_url", url, "not a fetched page or a link seen on the site")
+                continue
+            # Raw HTML links to every kind of third party; only the company's own pages or a form host qualify.
+            if not (scope.url_in_scope(found.original) or _is_form_provider(found.original)):
+                strip("contact_form_url", url, "neither on the company's domain nor a known form provider")
                 continue
             key = evidence_key(found.original) or found.original
             verified.setdefault(key, _canonical_or_original(found.original))
@@ -801,6 +918,10 @@ class Verifier:
             detected = classify_social(found.original)
             if detected == "linkedin_profile":
                 strip("social_url", channel.url, "a personal LinkedIn profile is not a company channel")
+                continue
+            if detected is None and is_social_host(found.original):
+                # x.com/intent/tweet, youtube.com/watch?v=..., facebook.com/sharer.php: a share or content link.
+                strip("social_url", channel.url, "a share, intent or content link, not a company profile")
                 continue
             if found.source_type == "external_search" and not index.url_affiliated(channel.url, terms):
                 strip("social_url", channel.url, "seen only in search results that never mention the company")
@@ -903,8 +1024,8 @@ class Verifier:
             if found is None:
                 continue
             leader.linkedin_url = found.original.split("?", 1)[0].split("#", 1)[0]
-            if found.source_type == "on_site" or leader.source_type == "external_search":
-                leader.source_type, leader.source_url = found.source_type, found.source_url
+            # Provenance is the LinkedIn URL's once one is present (schemas.LeaderProfile, as in _verify_leaders).
+            leader.source_type, leader.source_url = found.source_type, found.source_url
             messages.append(f"linkedin_url for {leader.name} filled from evidence: {leader.linkedin_url}")
         return messages
 
@@ -935,32 +1056,58 @@ class Verifier:
         strip: Callable[[str, str, str], None],
     ) -> list[SourceCitation]:
         citations: dict[str, SourceCitation] = {}
+        drafted_names = [
+            " ".join(parts) for leader in draft.key_leadership if len(parts := _name_parts(leader.name)) > 1
+        ]
 
-        def cite(url: str, used_for: str) -> bool:
+        def cite(url: str, used_for: str) -> None:
             key = evidence_key(url)
             if key is None:
-                return False
+                return
             if key in index.page_urls:
                 page_url, title = index.page_urls[key]
                 citations.setdefault(
                     key,
                     SourceCitation(url=page_url, source_type="on_site", title=title or None, used_for=used_for),
                 )
-                return True
-            if key in index.hit_urls:
+            elif key in index.hit_urls:
                 hit_url, title = index.hit_urls[key]
                 citations.setdefault(
                     key,
                     SourceCitation(url=hit_url, source_type="external_search", title=title or None, used_for=used_for),
                 )
-                return True
-            return False
+
+        def backs_record(key: str, url: str, used_for: str) -> bool:
+            """False when a source cited only for leaders and/or e-mails backs none of the verified ones: what it
+            supported was stripped, so the citation would be orphaned. Other uses (overview, ICP ...) keep it."""
+            kinds: set[str] = set()
+            for item in filter(None, (part.strip() for part in re.split(r"[,;/&|+]|\band\b", fold_text(used_for)))):
+                if _LEADERSHIP_USE_RE.search(item) or any(name in item for name in drafted_names):
+                    kinds.add("leaders")
+                elif _EMAIL_USE_RE.search(item):
+                    kinds.add("emails")
+                else:
+                    return True
+            backs_leader = any(
+                key in (evidence_key(leader.source_url), evidence_key(leader.linkedin_url or ""))
+                or index.text_on_page(leader.name, url)
+                for leader in leaders
+            )
+            backs_email = any(
+                evidence_key(entry.source_url) == key or index.text_on_page(entry.email, url) for entry in emails
+            )
+            return not kinds or ("leaders" in kinds and backs_leader) or ("emails" in kinds and backs_email)
 
         for source in draft.sources_used:
-            if not cite(source.url, " ".join(source.used_for.split())[:200]):
+            used_for = " ".join(source.used_for.split())[:200]
+            key = evidence_key(source.url) or ""
+            if key not in index.page_urls and key not in index.hit_urls:
                 strip("source", source.url, "not a fetched page or search result")
+            elif backs_record(key, source.url, used_for):
+                cite(source.url, used_for)
         for entry in emails:
             cite(entry.source_url, "contact_points.emails")
+        # A leader's source is where their LinkedIn URL was found when one is set, backfilled ones included.
         for leader in leaders:
             cite(leader.source_url, "key_leadership")
         if not citations:

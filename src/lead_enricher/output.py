@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -28,7 +29,9 @@ CSV_COLUMNS = (
     "missing_fields",
     "sources_used",
     "unverified_claims",
+    "verifier_stripped",
     "pages_visited",
+    "text_resources_read",
     "search_queries_run",
     "steps_taken",
     "input_tokens",
@@ -76,12 +79,32 @@ def build_batch_output(
     )
 
 
-def write_json(path: Path, output: BatchRunOutput) -> None:
-    """Write atomically (temp file + replace) so a crash never leaves a half-written ``output.json``."""
+class OutputWriteError(PermissionError):
+    """An output file could not be replaced - on Windows usually because it is open in another program."""
+
+
+def _write_atomically(path: Path, write: Callable[[Path], object]) -> None:
+    """Write via a temp file in the same directory + replace, so a crash or a locked target never leaves a torn
+    file. The temp file is always removed; ``PermissionError`` becomes :class:`OutputWriteError`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(output.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    try:
+        write(temporary)
+        temporary.replace(path)
+    except PermissionError as exc:
+        raise OutputWriteError(
+            f"permission denied writing {path} - close it if it is open in another program (e.g. Excel) and re-run"
+        ) from exc
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def write_json(path: Path, output: BatchRunOutput) -> None:
+    """Write ``output.json`` atomically; raises :class:`OutputWriteError` when the target is locked."""
+    _write_atomically(path, lambda target: target.write_text(output.model_dump_json(indent=2) + "\n", encoding="utf-8"))
 
 
 def append_checkpoint(path: Path, report: EnrichedDomainReport) -> None:
@@ -144,7 +167,9 @@ def report_to_row(report: EnrichedDomainReport) -> dict[str, str]:
         "missing_fields": "; ".join(lead.missing_fields),
         "sources_used": " | ".join(f"{source.url} [{source.source_type}]" for source in lead.sources_used),
         "unverified_claims": "; ".join(telemetry.unverified_claims),
+        "verifier_stripped": " | ".join(telemetry.verifier_stripped),
         "pages_visited": telemetry.pages_visited,
+        "text_resources_read": telemetry.text_resources_read,
         "search_queries_run": telemetry.search_queries_run,
         "steps_taken": telemetry.steps_taken,
         "input_tokens": telemetry.input_tokens,
@@ -159,9 +184,13 @@ def report_to_row(report: EnrichedDomainReport) -> dict[str, str]:
 
 
 def write_csv(path: Path, reports: list[EnrichedDomainReport]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(CSV_COLUMNS), quoting=csv.QUOTE_ALL)
-        writer.writeheader()
-        for report in reports:
-            writer.writerow(report_to_row(report))
+    """Write the flat CSV atomically; raises :class:`OutputWriteError` when the target is locked (open in Excel)."""
+
+    def write(target: Path) -> None:
+        with target.open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(CSV_COLUMNS), quoting=csv.QUOTE_ALL)
+            writer.writeheader()
+            for report in reports:
+                writer.writerow(report_to_row(report))
+
+    _write_atomically(path, write)

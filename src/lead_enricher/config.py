@@ -165,6 +165,9 @@ class Settings(BaseSettings):
     # Targeted "<name> <company> LinkedIn" lookups for leaders the research phase left without a profile.
     # Separate from max_searches (the navigator's budget); 0 disables the backfill.
     linkedin_backfill_searches: int = Field(default=2, ge=0)
+    # Non-LinkedIn "<name> <company>" / "<company> founders CEO" lookups that let a leader whose surname the
+    # evidence only abbreviates ("Jordan D.") be confirmed verbatim. Also outside max_searches; 0 disables them.
+    leader_confirmation_searches: int = Field(default=2, ge=0)
 
     # Output quality ------------------------------------------------------------------------
     overview_max_words: int = Field(default=50, gt=10)
@@ -200,10 +203,19 @@ class Settings(BaseSettings):
         }
         primary, gemini_default = field_map[role]
         if primary in self.model_fields_set:
-            return str(getattr(self, primary))
+            explicit = str(getattr(self, primary))
+            # A Claude id (say, NAVIGATOR_MODEL copied from .env.example) cannot run on Gemini; any other
+            # explicit model id is honoured.
+            if not (self.resolve_provider() == "gemini" and _is_anthropic_model(explicit)):
+                return explicit
         if self.resolve_provider() == "gemini":
             return str(getattr(self, gemini_default))
         return str(getattr(self, primary))
+
+
+def _is_anthropic_model(model: str) -> bool:
+    lowered = model.strip().lower()
+    return lowered.startswith("claude") or "anthropic." in lowered
 
 
 def load_settings(**overrides: Any) -> Settings:

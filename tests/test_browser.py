@@ -15,6 +15,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from conftest import make_settings
 from lead_enricher.scraper.browser import (
+    _MAX_HTML_BYTES,
     TRANSPARENT_GIF,
     BrowserManager,
     DomainBrowserSession,
@@ -78,6 +79,29 @@ def test_private_hosts_can_be_allowed_for_local_integration_tests() -> None:
     assert route_action("document", "http://127.0.0.1:8123/", allow_private_hosts=True) == "continue"
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "wss://www.postman.com/realtime",
+        "ws://www.postman.com/socket",
+        "file:///etc/passwd",
+        "ftp://www.postman.com/pub",
+        "chrome-extension://abcdef/script.js",
+        "http://[::1",  # unparseable
+    ],
+)
+def test_non_web_schemes_are_aborted(url: str) -> None:
+    assert route_action("document", url) == "abort"
+    assert route_action("websocket", url, allow_private_hosts=True) == "abort"  # even in local test mode
+
+
+def test_in_browser_schemes_still_load() -> None:
+    assert route_action("document", "about:blank") == "continue"
+    assert route_action("script", "blob:https://www.postman.com/0c9b0bd4-6f1e") == "continue"
+    assert route_action("font", "data:font/woff2;base64,d09GMgABAAAA") == "continue"
+    assert route_action("image", "data:image/png;base64,iVBORw0KGgo=") == "stub_image"
+
+
 # -- bot-block classification -------------------------------------------------------------------------
 
 
@@ -122,6 +146,18 @@ def test_soft_404_is_detected() -> None:
 
     assert classify_response(200, soft)[0] == "not_found"
     assert classify_response(200, article)[0] == "ok"  # long real page that merely mentions 404 in the title
+
+
+def test_title_is_found_behind_a_large_head_but_never_searched_in_a_multi_mb_body() -> None:
+    inline_css = "<style>" + ".c{color:red}" * 3_000 + "</style>"  # ~39KB of <head> before the <title>
+    late_title = f"<html><head>{inline_css}<title>Page not found</title></head><body>Oops</body></html>"
+    padding = "<style>" + "x" * 160_000 + "</style>"
+    buried = (
+        f"<html><head>{padding}<title>Just a moment...</title></head><body>{'<p>Real text.</p>' * 80}</body></html>"
+    )
+
+    assert classify_response(200, late_title)[0] == "not_found"
+    assert classify_response(200, buried) == ("ok", "")  # a <title> past the 150KB scan window is not looked for
 
 
 # -- plain-HTTP path ------------------------------------------------------------------------------------
@@ -227,15 +263,20 @@ async def test_fetch_text_reads_text_resources_and_rejects_spa_shells() -> None:
 
 
 class FakeResponse:
-    def __init__(self, status: int) -> None:
+    def __init__(self, status: int, content_type: str = "text/html; charset=utf-8") -> None:
         self.status = status
+        self.headers = {"content-type": content_type}
 
 
 class FakePage:
-    def __init__(self, status: int, html: str, goto_error: Exception | None = None) -> None:
+    def __init__(
+        self, status: int, html: str, goto_error: Exception | None = None, content_type: str = "text/html"
+    ) -> None:
         self.url = "about:blank"
         self._status, self._html, self._goto_error = status, html, goto_error
+        self._content_type = content_type
         self.goto_kwargs: dict[str, Any] = {}
+        self.content_calls = 0
         self.closed = False
 
     def on(self, event: str, handler: Any) -> None:
@@ -246,9 +287,10 @@ class FakePage:
         if self._goto_error is not None:
             raise self._goto_error
         self.url = url
-        return FakeResponse(self._status)
+        return FakeResponse(self._status, self._content_type)
 
     async def content(self) -> str:
+        self.content_calls += 1
         return self._html
 
     async def close(self) -> None:
@@ -334,6 +376,67 @@ async def test_browser_error_with_failing_fallback_reports_both() -> None:
     assert "call log" not in result.detail
 
 
+async def test_a_non_html_browser_response_is_a_final_structured_failure() -> None:
+    http_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        http_calls.append(str(request.url))
+        return html_response()
+
+    page = FakePage(200, '<html><body><pre>{"plans": []}</pre></body></html>', content_type="application/json")
+    result = await http_session(handler, FakeContext(page)).fetch("https://www.acme-corp.com/api/plans")
+
+    assert result.status == "error" and result.method == "playwright" and result.http_status == 200
+    assert result.detail == "not HTML (application/json)" and result.html == ""
+    assert page.content_calls == 0  # Chromium's JSON viewer page is never read or parsed
+    assert result.fallback_used is False and http_calls == []  # plain HTTP would only fetch the same JSON again
+
+
+async def test_a_js_redirect_during_hydration_to_a_private_host_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    http_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        http_calls.append(str(request.url))
+        return html_response()
+
+    page = FakePage(200, REAL_PAGE)
+    session = http_session(handler, FakeContext(page))
+
+    async def js_redirect(settling: Any) -> None:
+        settling.url = "http://169.254.169.254/latest/meta-data/"  # e.g. location.href = ... or a meta refresh
+
+    monkeypatch.setattr(session, "_settle", js_redirect)
+
+    result = await session.fetch("https://www.acme-corp.com/about")
+
+    assert result.detail.startswith("browser error (unsafe redirect)")
+    assert page.content_calls == 1  # only the pre-hydration DOM was read; the redirected page never was
+    assert http_calls == ["https://www.acme-corp.com/about"]  # the fallback refetched the original URL only
+    assert result.final_url == "https://www.acme-corp.com/about"
+
+
+async def test_browser_html_is_capped_and_classified_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    threads: list[str] = []
+
+    def recording_classify(http_status: int | None, html: str) -> tuple[str, str]:
+        threads.append(threading.current_thread().name)
+        return classify_response(http_status, html)
+
+    async def no_settle(page: Any) -> None:
+        return None
+
+    monkeypatch.setattr("lead_enricher.scraper.browser.classify_response", recording_classify)
+    huge = REAL_PAGE.replace("</main>", "<p>" + "x" * 3_500_000 + "</p></main>")
+    session = http_session(lambda request: html_response(), FakeContext(FakePage(200, huge)))
+    monkeypatch.setattr(session, "_settle", no_settle)
+
+    result = await session.fetch("https://www.acme-corp.com/")
+
+    assert result.ok and result.method == "playwright"
+    assert len(result.html) == _MAX_HTML_BYTES
+    assert threads and threading.main_thread().name not in threads  # never on the event loop's thread
+
+
 # -- teardown -----------------------------------------------------------------------------------------------
 
 
@@ -383,6 +486,79 @@ async def test_launch_failure_degrades_to_plain_http(monkeypatch: pytest.MonkeyP
 
     assert manager.available is False and manager.launch_error == "Executable doesn't exist at chromium-1234"
     assert session.has_browser is False and result.ok and result.method == "httpx"
+
+
+async def test_chromium_is_launched_with_webrtc_confined_to_the_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    launches: list[dict[str, Any]] = []
+
+    class FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class FakeChromium:
+        async def launch(self, **kwargs: Any) -> FakeBrowser:
+            launches.append(kwargs)
+            return FakeBrowser()
+
+    class FakePlaywright:
+        chromium = FakeChromium()
+
+        async def start(self) -> FakePlaywright:
+            return self
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr("lead_enricher.scraper.browser.async_playwright", FakePlaywright)
+    settings = make_settings()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: html_response()))
+    manager = BrowserManager(settings, http_client=client)
+
+    await manager.start()
+    await manager.stop()
+
+    # Without the flag a page's WebRTC/STUN traffic could use UDP that never passes through the egress proxy.
+    assert launches == [
+        {"headless": settings.headless, "args": ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]}
+    ]
+
+
+async def test_guarded_contexts_route_every_host_through_the_egress_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    contexts: list[dict[str, Any]] = []
+
+    class FakeBrowser:
+        async def new_context(self, **kwargs: Any) -> FakeContext:
+            contexts.append(kwargs)
+            return FakeContext()
+
+        async def close(self) -> None:
+            return None
+
+    class FakeChromium:
+        async def launch(self, **kwargs: Any) -> FakeBrowser:
+            return FakeBrowser()
+
+    class FakePlaywright:
+        chromium = FakeChromium()
+
+        async def start(self) -> FakePlaywright:
+            return self
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr("lead_enricher.scraper.browser.async_playwright", FakePlaywright)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: html_response()))
+    manager = BrowserManager(make_settings(), http_client=client)
+
+    await manager.start()  # binds the loopback egress proxy (no network traffic)
+    session = await manager.new_session()
+    await session.close()
+    await manager.stop()
+
+    proxy = contexts[0]["proxy"]
+    assert proxy["server"].startswith("http://127.0.0.1:")
+    assert proxy["bypass"] == ""  # no bypass list: not even loopback skips the guard
 
 
 # -- real Chromium against a local server ---------------------------------------------------------------------

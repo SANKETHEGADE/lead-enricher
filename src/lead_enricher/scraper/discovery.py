@@ -41,6 +41,11 @@ _MD_LINK_RE: Final[re.Pattern[str]] = re.compile(r"\[([^\]]{1,160})\]\(\s*(<?[^)
 _LOW_VALUE_SITEMAP_RE: Final[re.Pattern[str]] = re.compile(
     r"post|blog|docs|tag|categor|author|product-|changelog|integration|template|glossary|video", re.IGNORECASE
 )
+_HIGH_VALUE_SITEMAP_RE: Final[re.Pattern[str]] = re.compile(r"page|company|core|static", re.IGNORECASE)
+_SITEMAP_SHARD_RE: Final[re.Pattern[str]] = re.compile(r"(\d{1,9})\.xml(?:\.gz)?$", re.IGNORECASE)
+# A path nobody linked to and the plain-HTTP probe could not confirm ranks below the same page type found on
+# the site (and never reaches "high" priority).
+_GUESS_PENALTY: Final[float] = 3.0
 
 # (pattern over the URL path, page type, base score). First match wins, so order = precedence.
 _RAW_PATH_RULES: Final[tuple[tuple[str, PageType, float], ...]] = (
@@ -99,6 +104,8 @@ class TextResources:
     llms_text: str = ""
     llms_url: str = ""
     llms_links: list[tuple[str, str]] = field(default_factory=list)
+    # Child / robots-declared sitemaps queued by read_root_resources for read_child_sitemaps.
+    pending_sitemaps: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
 
@@ -135,6 +142,21 @@ def parse_sitemap(xml: str) -> tuple[list[str], list[str]]:
         else:
             pages.append(location)
     return pages[:_MAX_SITEMAP_URLS], children
+
+
+def _child_sitemap_rank(url: str) -> tuple[bool, bool, int, str]:
+    """Sort key for child sitemaps: page/company/core/static first, numbered shards next, blog/docs/posts last.
+
+    Only the path is inspected, so a host such as ``postman.com`` or ``pagerduty.com`` is not "post"/"page".
+    """
+    path = urlsplit(url).path.lower()
+    shard = _SITEMAP_SHARD_RE.search(path)
+    return (
+        bool(_LOW_VALUE_SITEMAP_RE.search(path)),
+        not _HIGH_VALUE_SITEMAP_RE.search(path),
+        int(shard.group(1)) if shard else -1,  # unnumbered before sitemap-1.xml, sitemap-1 before sitemap-12
+        url,
+    )
 
 
 def parse_robots(text: str) -> tuple[RobotFileParser, list[str]]:
@@ -204,7 +226,7 @@ def build_candidates(
         if existing is None:
             merged[key] = Candidate(decision.url, page_type, base + bonus, [source], label[:80])
             return
-        if source not in existing.sources:
+        if source not in existing.sources and source != "guess":  # an unverified guess corroborates nothing
             existing.sources.append(source)
             existing.score += bonus if bonus > 0 else 0.25  # corroboration by a second source
         if not existing.label and label:
@@ -226,7 +248,7 @@ def build_candidates(
         elif status is None or status in BLOCKED_STATUSES:
             # The plain-HTTP probe was refused or unreachable: existence is unknown, so keep it as a guess
             # for the real browser to try. Definite 404/410s are dropped.
-            add(url, "guess")
+            add(url, "guess", bonus=-_GUESS_PENALTY)
 
     ranked = sorted(merged.values(), key=lambda item: (-item.score, len(item.url)))
     typed = [item for item in ranked if item.page_type != "other"]
@@ -244,6 +266,18 @@ def build_candidates(
 
 async def read_text_resources(fetcher: PageFetcher, scope: DomainScope) -> TextResources:
     """Fetch robots.txt, sitemap.xml and llms.txt concurrently; follow a few child sitemaps."""
+    resources = await read_root_resources(fetcher, scope)
+    await read_child_sitemaps(fetcher, scope, resources)
+    return resources
+
+
+async def read_root_resources(fetcher: PageFetcher, scope: DomainScope) -> TextResources:
+    """Fetch robots.txt, sitemap.xml and llms.txt concurrently.
+
+    Child sitemaps are only queued: the caller fetches the homepage first, so a redirect to the site's real
+    origin (:meth:`DomainScope.adopt_origin`) is known before :func:`read_child_sitemaps` filters them by
+    scope. ``llms.txt`` links resolve against the URL the file was actually served from.
+    """
     origin = scope.preferred_origin
     resources = TextResources()
     robots_res, sitemap_res, llms_res = await asyncio.gather(
@@ -259,21 +293,30 @@ async def read_text_resources(fetcher: PageFetcher, scope: DomainScope) -> TextR
     else:
         resources.notes.append("robots.txt not available")
 
-    pending: list[str] = []
     if sitemap_res.ok:
         pages, children = parse_sitemap(sitemap_res.text)
         resources.sitemap_urls.extend(pages)
         resources.sitemaps_read.append(sitemap_res.final_url)
-        pending.extend(children)
+        resources.pending_sitemaps.extend(children)
     else:
-        pending.extend(url for url in declared_sitemaps if scope.url_in_scope(url))
-        if not pending:
-            resources.notes.append("sitemap.xml not available")
+        resources.pending_sitemaps.extend(declared_sitemaps)
 
-    children_to_read = sorted(
-        {url for url in pending if scope.url_in_scope(url)},
-        key=lambda url: (bool(_LOW_VALUE_SITEMAP_RE.search(url)), url),
-    )[:_MAX_CHILD_SITEMAPS]
+    if llms_res.ok:
+        resources.llms_text = llms_res.text
+        resources.llms_url = llms_res.final_url
+        resources.llms_links = parse_llms_txt(llms_res.text, llms_res.final_url)
+    else:
+        resources.notes.append("llms.txt not available")
+    return resources
+
+
+async def read_child_sitemaps(fetcher: PageFetcher, scope: DomainScope, resources: TextResources) -> None:
+    """Read the best few queued child sitemaps that are in ``scope`` (once the homepage settled its origin)."""
+    in_scope_children = {url for url in resources.pending_sitemaps if scope.url_in_scope(url)}
+    resources.pending_sitemaps = []
+    if not resources.sitemaps_read and not in_scope_children:
+        resources.notes.append("sitemap.xml not available")
+    children_to_read = sorted(in_scope_children, key=_child_sitemap_rank)[:_MAX_CHILD_SITEMAPS]
     if children_to_read:
         child_results = await asyncio.gather(*(fetcher.fetch_text(url) for url in children_to_read))
         for child in child_results:
@@ -283,14 +326,6 @@ async def read_text_resources(fetcher: PageFetcher, scope: DomainScope) -> TextR
             resources.sitemap_urls.extend(pages)
             resources.sitemaps_read.append(child.final_url)
     resources.sitemap_urls = list(dict.fromkeys(resources.sitemap_urls))[:_MAX_SITEMAP_URLS]
-
-    if llms_res.ok:
-        resources.llms_text = llms_res.text
-        resources.llms_url = llms_res.final_url
-        resources.llms_links = parse_llms_txt(llms_res.text, f"{origin}/")
-    else:
-        resources.notes.append("llms.txt not available")
-    return resources
 
 
 async def probe_high_signal_paths(

@@ -20,6 +20,7 @@ import asyncio
 import base64
 import re
 import time
+import zlib
 from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol
@@ -78,10 +79,17 @@ BLOCKED_THIRD_PARTY_HOSTS: Final[tuple[str, ...]] = (
     "heapanalytics.com",
     "optimizely.com",
 )
+# WebRTC may only use proxied connections, so a page cannot open UDP/STUN traffic that skips the egress proxy.
+CHROMIUM_ARGS: Final[tuple[str, ...]] = ("--force-webrtc-ip-handling-policy=disable_non_proxied_udp",)
 BLOCKED_STATUSES: Final[frozenset[int]] = frozenset({401, 403, 429, 503})
 NOT_FOUND_STATUSES: Final[frozenset[int]] = frozenset({404, 410})
+# Schemes a page may load; everything else (ws://, wss://, file://, ftp://, chrome:// ...) is aborted.
+_ROUTABLE_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https", "data", "blob", "about"})
 _MAX_HTML_BYTES: Final[int] = 3_000_000
 _MAX_REDIRECTS: Final[int] = 5
+_TITLE_SCAN_CHARS: Final[int] = 150_000  # <title> lives in <head>; never regex-scan a multi-MB body for it
+_NOT_HTML: Final[str] = "not HTML"
+_GZIP_MAGIC: Final[bytes] = b"\x1f\x8b"
 
 _TITLE_RE: Final[re.Pattern[str]] = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _CHALLENGE_TITLE_RE: Final[re.Pattern[str]] = re.compile(
@@ -202,18 +210,25 @@ def _host_matches(host: str, suffixes: tuple[str, ...]) -> bool:
 def route_action(resource_type: str, url: str, *, allow_private_hosts: bool = False) -> RouteAction:
     """Decide what to do with one browser request.
 
+    * schemes other than ``http(s)``, ``data``, ``blob`` and ``about`` (``ws://``, ``file://`` ...) are aborted;
     * requests to non-public hosts (IP literals, localhost, odd ports) are aborted - the SSRF guard for
       redirects and sub-resources;
     * ``media`` is aborted, ``image`` is answered with a 1x1 GIF;
     * analytics/chat hosts are aborted, except top-level or frame ``document`` requests;
     * ``document``, ``script``, ``stylesheet``, ``xhr`` and ``fetch`` from the site itself always continue.
     """
-    scheme = urlsplit(url).scheme.lower()
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "abort"
+    scheme = parts.scheme.lower()
+    if scheme not in _ROUTABLE_SCHEMES:
+        return "abort"
     if scheme in ("http", "https") and not allow_private_hosts and not is_public_http_url(url):
         return "abort"
     if resource_type == "media":
         return "abort"
-    host = (urlsplit(url).hostname or "").lower()
+    host = (parts.hostname or "").lower()
     if resource_type != "document" and _host_matches(host, BLOCKED_THIRD_PARTY_HOSTS):
         return "abort"
     if resource_type == "image":
@@ -225,20 +240,24 @@ def visible_text_length(html: str) -> int:
     return len(re.sub(r"\s+", " ", _TAG_STRIP_RE.sub(" ", html)).strip())
 
 
+def _page_title(html: str) -> str:
+    match = _TITLE_RE.search(html[:_TITLE_SCAN_CHARS])
+    return re.sub(r"\s+", " ", match.group(1)).strip() if match else ""
+
+
 def detect_challenge(html: str) -> str | None:
     """Name the bot-protection interstitial this page is, or ``None`` for a real page.
 
     Marker strings alone are not enough - plenty of legitimate pages embed Turnstile or reCAPTCHA in a
     form - so markers only count when the page has almost no visible text.
     """
-    title_match = _TITLE_RE.search(html[:20_000])
-    title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else ""
+    title = _page_title(html)
     if title and _CHALLENGE_TITLE_RE.search(title):
         return f"challenge page (title: {title[:80]!r})"
     lowered = html.lower()
-    for marker in _CHALLENGE_MARKERS:
-        if marker in lowered and visible_text_length(html) < 600:
-            return f"challenge page (marker: {marker})"
+    marker = next((marker for marker in _CHALLENGE_MARKERS if marker in lowered), None)
+    if marker is not None and visible_text_length(html) < 600:
+        return f"challenge page (marker: {marker})"
     return None
 
 
@@ -253,8 +272,7 @@ def classify_response(http_status: int | None, html: str) -> tuple[FetchStatus, 
     challenge = detect_challenge(html)
     if challenge:
         return "blocked", challenge
-    title_match = _TITLE_RE.search(html[:20_000])
-    if title_match and _SOFT_404_TITLE_RE.search(title_match.group(1)) and visible_text_length(html) < 1_500:
+    if _SOFT_404_TITLE_RE.search(_page_title(html)) and visible_text_length(html) < 1_500:
         return "not_found", "soft 404 (not-found page served with HTTP 200)"
     return "ok", ""
 
@@ -262,6 +280,14 @@ def classify_response(http_status: int | None, html: str) -> tuple[FetchStatus, 
 def _first_line(error: BaseException) -> str:
     text = str(error).strip().splitlines()
     return text[0][:200] if text else type(error).__name__
+
+
+def _gunzip_text(data: bytes, max_bytes: int) -> str:
+    """Inflate a gzip body, producing at most ``max_bytes`` bytes (any further output is never materialised)."""
+    if max_bytes <= 0:
+        return ""
+    inflater = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)  # gzip container only
+    return inflater.decompress(data, max_bytes).decode("utf-8", errors="replace")
 
 
 class EgressRefused(httpx.HTTPError):
@@ -365,7 +391,8 @@ class DomainBrowserSession:
         """Fetch a page with Chromium; fall back to plain HTTP when the browser times out or errors.
 
         A ``blocked`` or ``not_found`` browser result is final - retrying a refused request with another
-        client would be working around the site's bot protection.
+        client would be working around the site's bot protection. So is a non-HTML response: plain HTTP
+        would only download the same document again.
         """
         started = time.monotonic()
         if not self._url_allowed(url):
@@ -373,7 +400,7 @@ class DomainBrowserSession:
         browser_result: FetchResult | None = None
         if self._context is not None:
             browser_result = await self._fetch_with_browser(url)
-            if browser_result.status not in ("timeout", "error"):
+            if browser_result.status not in ("timeout", "error") or browser_result.detail.startswith(_NOT_HTML):
                 browser_result.elapsed_ms = int((time.monotonic() - started) * 1000)
                 return browser_result
         fallback = await self._fetch_with_httpx(url)
@@ -414,14 +441,23 @@ class DomainBrowserSession:
                     method="playwright",
                     detail=f"HTTP {http_status}",
                 )
-            html = await page.content()
-            status, detail = classify_response(http_status, html)
+            content_type = response.headers.get("content-type", "").lower() if response is not None else ""
+            if http_status is not None and http_status < 400 and content_type and "html" not in content_type:
+                # Chromium wraps JSON/XML/text in a viewer page; that is not a page to clean and extract from.
+                detail = f"{_NOT_HTML} ({content_type})"
+                return FetchResult(url, final_url, "error", http_status, method="playwright", detail=detail)
+            html = (await page.content())[:_MAX_HTML_BYTES]
+            # Regex passes over multi-MB DOMs run off the event loop so other domains keep making progress.
+            status, detail = await asyncio.to_thread(classify_response, http_status, html)
             if status != "ok":
                 return FetchResult(url, final_url, status, http_status, method="playwright", detail=detail)
             await self._settle(page)
-            html = await page.content()
             final_url = page.url
-            status, detail = classify_response(http_status, html)
+            if not self._url_allowed(final_url):
+                # A JS or meta-refresh redirect during hydration faces the same guard as the first navigation.
+                return FetchResult(url, final_url, "error", http_status, method="playwright", detail="unsafe redirect")
+            html = (await page.content())[:_MAX_HTML_BYTES]
+            status, detail = await asyncio.to_thread(classify_response, http_status, html)
             return FetchResult(
                 url,
                 final_url,
@@ -516,10 +552,10 @@ class DomainBrowserSession:
                 "error",
                 response.status_code,
                 method="httpx",
-                detail=f"not HTML ({content_type})",
+                detail=f"{_NOT_HTML} ({content_type})",
             )
         html = response.text[:_MAX_HTML_BYTES]
-        status, detail = classify_response(response.status_code, html)
+        status, detail = await asyncio.to_thread(classify_response, response.status_code, html)
         return FetchResult(
             url,
             final_url,
@@ -531,23 +567,38 @@ class DomainBrowserSession:
         )
 
     async def fetch_text(self, url: str, max_bytes: int = 1_500_000) -> TextFetchResult:
-        """Read a small text resource (robots.txt, sitemap.xml, llms.txt) over plain HTTP."""
+        """Read a small text resource (robots.txt, sitemap.xml[.gz], llms.txt) over plain HTTP."""
         try:
             response = await self._request_following_redirects(url)
         except httpx.HTTPError as exc:
             return TextFetchResult(url, url, None, detail=_first_line(exc))
-        text = response.text[:max_bytes] if response.status_code == 200 else ""
+        final_url = str(response.url)
+        text = ""
+        if response.status_code == 200 and response.content.startswith(_GZIP_MAGIC):
+            # A .xml.gz file served as-is (no Content-Encoding). The inflated size is capped at max_bytes, so a
+            # small "gzip bomb" cannot expand into gigabytes of memory.
+            try:
+                text = _gunzip_text(response.content, max_bytes)
+            except zlib.error:
+                return TextFetchResult(url, final_url, response.status_code, detail="invalid gzip data")
+        elif response.status_code == 200:
+            text = response.text[:max_bytes]
         if text and "<html" in text[:2_000].lower() and not url.endswith((".xml", ".xml.gz")):
             # A catch-all SPA route answered with its HTML shell: the text resource does not exist.
-            return TextFetchResult(url, str(response.url), 404, detail="HTML shell served instead of a text file")
-        return TextFetchResult(url, str(response.url), response.status_code, text=text)
+            return TextFetchResult(url, final_url, 404, detail="HTML shell served instead of a text file")
+        return TextFetchResult(url, final_url, response.status_code, text=text)
 
     async def probe(self, url: str) -> int | None:
-        """Cheap existence check: the final HTTP status for ``url`` or ``None`` when unreachable."""
+        """Cheap existence check: the final HTTP status for ``url`` or ``None`` when unreachable.
+
+        A 200 whose ``<title>`` reads "Page not found" / "404" (a catch-all route) is reported as 404.
+        """
         try:
             response = await self._request_following_redirects(url)
         except httpx.HTTPError:
             return None
+        if response.status_code == 200 and _SOFT_404_TITLE_RE.search(_page_title(response.text)):
+            return 404
         return response.status_code
 
     # -- teardown ---------------------------------------------------------------------------
@@ -645,7 +696,9 @@ class BrowserManager:
             self._proxy = proxy
         try:
             self._playwright = await async_playwright().start()
-            self._browser = await self._playwright.chromium.launch(headless=self._settings.headless)
+            self._browser = await self._playwright.chromium.launch(
+                headless=self._settings.headless, args=list(CHROMIUM_ARGS)
+            )
         except Exception as exc:
             self.launch_error = _first_line(exc)
             self._browser = None
@@ -673,7 +726,8 @@ class BrowserManager:
                     permissions=[],
                     service_workers="block",
                     accept_downloads=False,
-                    proxy={"server": proxy.url} if proxy is not None else None,
+                    # An explicit empty bypass list: no host, loopback included, may skip the egress proxy.
+                    proxy={"server": proxy.url, "bypass": ""} if proxy is not None else None,
                 )
             except PlaywrightError:
                 context = None

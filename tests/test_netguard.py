@@ -34,6 +34,11 @@ from lead_enricher.scraper.netguard import GUARD_HEADER, EgressGuard, EgressProx
         ("fe80::1%eth0", False),
         ("::ffff:127.0.0.1", False),  # IPv4-mapped loopback
         ("::ffff:93.184.215.14", True),
+        ("64:ff9b::7f00:1", False),  # RFC 6052 NAT64 of 127.0.0.1
+        ("64:ff9b::a9fe:a9fe", False),  # NAT64 of 169.254.169.254
+        ("64:ff9b::808:808", True),  # NAT64 of 8.8.8.8
+        ("64:ff9b:1::808:808", False),  # RFC 8215 local-use NAT64 is refused outright
+        ("64:ff9b:1:abcd::5db8:d70e", False),
         ("not-an-ip", False),
     ],
 )
@@ -72,6 +77,21 @@ async def test_guard_refuses_hosts_that_resolve_to_private_addresses() -> None:
     assert not rebind.allowed and "127.0.0.1" in rebind.reason
     assert not split.allowed and "10.0.0.5" in split.reason  # every answer must be public, not just one
     assert not missing.allowed and "DNS lookup failed" in missing.reason
+
+
+async def test_guard_refuses_dns64_answers_that_translate_to_private_addresses() -> None:
+    guard = EgressGuard(
+        resolver=fake_resolver(
+            {"nat64.attacker.com": ["64:ff9b::a9fe:a9fe"], "v6only.example.org": ["64:ff9b::808:808"]}
+        )
+    )
+
+    refused = await guard.check("nat64.attacker.com", 80)
+    allowed = await guard.check("v6only.example.org", 443)
+
+    assert not refused.allowed and "64:ff9b::a9fe:a9fe" in refused.reason  # the gateway would reach 169.254.169.254
+    assert allowed.allowed and allowed.addresses == ("64:ff9b::808:808",)
+    assert not (await guard.check("[64:ff9b::7f00:1]", 443)).allowed  # an IP literal is judged the same way
 
 
 async def test_guard_checks_ip_literals_ports_and_hostnames_without_dns() -> None:

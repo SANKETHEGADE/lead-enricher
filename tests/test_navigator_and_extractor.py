@@ -379,10 +379,13 @@ async def test_kickoff_message_carries_the_run_state_and_search_flag(client: Fak
 
 
 def test_allocate_page_budgets_caps_each_page_then_scales_to_the_total() -> None:
-    assert allocate_page_budgets([1_000, 5_000], 3_500, 20_000) == [1_000, 3_500]
+    # Spare budget is water-filled into the page that was capped at per_page.
+    assert allocate_page_budgets([1_000, 5_000], 3_500, 20_000) == [1_000, 5_000]
+    assert allocate_page_budgets([1_000, 30_000, 30_000], 3_500, 20_000) == [1_000, 9_500, 9_500]
     scaled = allocate_page_budgets([3_500] * 10, 3_500, 20_000)
     assert scaled == [2_000] * 10 and sum(scaled) <= 20_000
     assert allocate_page_budgets([3_500] * 100, 3_500, 20_000) == [400] * 100  # floor keeps every page readable
+    assert allocate_page_budgets([3_500] * 100 + [120], 3_500, 20_000)[-1] == 120  # the floor never exceeds a page
     assert allocate_page_budgets([], 3_500, 20_000) == []
     assert allocate_page_budgets([0, 0], 3_500, 20_000) == [0, 0]
 
@@ -539,10 +542,56 @@ def test_apply_triage_keeps_known_urls_only_and_ranks_by_priority() -> None:
     assert ranked[0].sources == ["nav"] and ranked[0].label == "About"
 
 
+def test_apply_triage_keeps_the_model_order_within_a_priority_level() -> None:
+    # The heuristic scores rank /about (12) above /security (9); the model put /security first.
+    result = TriageResult.model_validate_json(
+        triage_json(
+            ("https://www.acme-corp.com/security", "security", "high"),
+            ("https://www.acme-corp.com/about", "about", "high"),
+        )
+    )
+
+    assert [candidate.url for candidate in apply_triage(result, candidates())] == [
+        "https://www.acme-corp.com/security",
+        "https://www.acme-corp.com/about",
+    ]
+
+
+TRIAGE_SETTINGS = {"site_map_candidate_limit": 3}  # four candidates: more than fit, so triage runs
+
+
+async def test_triage_is_skipped_when_the_candidates_already_fit(client: FakeClient, reporter: RunReporter) -> None:
+    tracker = CostTracker()
+    result = await triage_candidates(client, make_settings(), tracker, reporter, "acme-corp.com", candidates())
+
+    assert result is None and client.messages.calls == [] and tracker.records == []
+
+
+async def test_triage_tops_up_a_short_pick_list_with_heuristic_candidates(
+    client: FakeClient, reporter: RunReporter
+) -> None:
+    client.messages.script(
+        "TriageResult", json_message(triage_json(("https://www.acme-corp.com/contact", "contact", "high")))
+    )
+    settings = make_settings(**TRIAGE_SETTINGS)
+
+    ranked = await triage_candidates(client, settings, CostTracker(), reporter, "acme-corp.com", candidates())
+
+    assert ranked is not None
+    assert [candidate.url for candidate in ranked] == [
+        "https://www.acme-corp.com/contact",  # the model's pick first
+        "https://www.acme-corp.com/pricing",  # then unpicked candidates in heuristic order, up to the limit
+        "https://www.acme-corp.com/about",
+    ]
+    call = client.messages.calls[0]
+    assert "thinking" not in call  # ranking URLs is a cheap classification: no extended thinking
+
+
 async def test_triage_failure_returns_none_so_heuristics_are_kept(client: FakeClient, reporter: RunReporter) -> None:
     client.messages.script("TriageResult", api_status_error(anthropic.InternalServerError, 503))
     tracker = CostTracker()
-    result = await triage_candidates(client, make_settings(), tracker, reporter, "acme-corp.com", candidates())
+    settings = make_settings(**TRIAGE_SETTINGS)
+    result = await triage_candidates(client, settings, tracker, reporter, "acme-corp.com", candidates())
     assert result is None
     call = client.messages.calls[0]
     assert call["model"] == "claude-haiku-5-5" and call["output_config"]["effort"] == "low"
@@ -554,7 +603,8 @@ async def test_triage_with_only_invented_urls_returns_none(client: FakeClient, r
         "TriageResult", json_message(triage_json(("https://www.acme-corp.com/made-up-team-page", "team", "high")))
     )
     tracker = CostTracker()
-    assert await triage_candidates(client, make_settings(), tracker, reporter, "acme-corp.com", candidates()) is None
+    settings = make_settings(**TRIAGE_SETTINGS)
+    assert await triage_candidates(client, settings, tracker, reporter, "acme-corp.com", candidates()) is None
     assert [record.stage for record in tracker.records] == ["triage"]
 
 
@@ -576,7 +626,7 @@ def discovery_fetcher() -> FakeFetcher:
 
 
 async def discover_with_triage(client: FakeClient, reporter: RunReporter) -> ResearchState:
-    settings = make_settings()
+    settings = make_settings(site_map_candidate_limit=6)  # more candidates than fit, so triage runs
     state = make_state(settings=settings)
     tracker = CostTracker()
 
@@ -600,7 +650,7 @@ async def test_discovery_falls_back_to_heuristic_ranking_when_triage_invents_url
     assert state.site_map is not None and not state.site_map.triaged
     assert "triage unavailable; candidates ranked by URL heuristics" in state.site_map.notes
     urls = [candidate.url for candidate in state.site_map.candidates]
-    assert len(urls) >= 7 and not any("invented" in url for url in urls)
+    assert len(urls) == 6 and not any("invented" in url for url in urls)
     assert all(candidate.page_type != "other" for candidate in state.site_map.candidates)
 
 
@@ -616,7 +666,9 @@ async def test_discovery_uses_the_triage_ranking_when_it_succeeds(client: FakeCl
     )
     state = await discover_with_triage(client, reporter)
     assert state.site_map is not None and state.site_map.triaged
-    assert [canonical_key(candidate.url) for candidate in state.site_map.candidates] == [
+    keys = [canonical_key(candidate.url) for candidate in state.site_map.candidates]
+    assert keys[:2] == [
         canonical_key("https://acme-corp.com/leadership"),
         canonical_key("https://acme-corp.com/contact"),
     ]
+    assert len(keys) == 6 and len(set(keys)) == 6  # topped up with unpicked heuristic candidates

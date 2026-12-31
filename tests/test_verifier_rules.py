@@ -15,6 +15,7 @@ from lead_enricher.agent.state import ResearchState, SearchRecord
 from lead_enricher.agent.verifier import (
     EvidenceIndex,
     Verifier,
+    _mentions_any,
     apply_confidence_ceilings,
     categorize_email,
     company_terms,
@@ -321,6 +322,50 @@ async def test_contacts_seen_only_in_unaffiliated_search_hits_are_stripped(
     reason = "seen only in search results that never mention the company"
     assert f"email: sales@globex.io ({reason})" in verified.stripped
     assert f"social_url: https://github.com/globex ({reason})" in verified.stripped
+
+
+async def test_phones_seen_only_in_unaffiliated_search_hits_are_stripped(
+    rich_state: ResearchState, reporter: RunReporter
+) -> None:
+    with_hits(
+        rich_state,
+        hit("Globex Corporation - Contact", "https://globex.io/contact", "Call Globex sales on +1 212 555 0199."),
+        hit("Acme Corp press kit", "https://news.example.com/acme", "Acme Corp press line: +1 646 555 0123."),
+    )
+
+    verified = await Verifier(reporter).verify(draft(phones=["+1 212 555 0199", "+1 646 555 0123"]), rich_state)
+
+    assert verified.lead.contact_points.phones == ["+16465550123"]
+    assert verified.stripped == ["phone: +1 212 555 0199 (seen only in search results that never mention the company)"]
+
+
+@pytest.mark.parametrize(
+    ("text", "terms", "mentioned"),
+    [
+        ("rapid tooling for teams", ("api",), False),
+        ("an important voice in the postgres community", ("ant",), False),
+        ("evaporating vapid ideas", ("vapi",), False),
+        ("jordan d. - founder, ceo @ vapi", ("vapi",), True),
+        ("docs at https://vapi.ai and @vapi_ai", ("vapi",), True),
+        ("ant wilson, cto", ("ant",), True),
+        ("follow getpostman for updates", ("postman",), True),  # longer terms may still match glued
+        ("supabase.com raises a series c", ("supa base",), True),
+    ],
+)
+def test_short_company_terms_must_stand_as_whole_words(text: str, terms: tuple[str, ...], mentioned: bool) -> None:
+    assert _mentions_any(text, terms) is mentioned
+
+
+def test_a_namesake_hit_that_only_contains_a_short_brand_inside_a_word_is_not_affiliated() -> None:
+    state = with_hits(
+        make_state("vapi.ai"),
+        hit("Jordan Dearsley - Rapid prototyping coach", "https://coach.example.com/jd", "Evaporating vapid ideas."),
+    )
+
+    terms = company_terms("Vapi", "vapi.ai")
+
+    assert terms == ("vapi",)
+    assert EvidenceIndex.build(state).find_text("Jordan Dearsley", search_terms=terms) is None
 
 
 @pytest.mark.parametrize(
